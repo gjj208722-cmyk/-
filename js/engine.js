@@ -69,7 +69,10 @@ export function isOverdue(due, today = new Date()) {
 
 export function isThisWeek(due, today = new Date()) {
   if (!due) return false;
-  return due >= startOfWeek(today) && due <= endOfWeek(today);
+  const day = toDate(due);
+  const start = startOfWeek(today);
+  const end = endOfWeek(today);
+  return day >= start && day <= end;
 }
 
 export function resolveChineseDate(text, anchorValue = new Date()) {
@@ -218,7 +221,26 @@ const TITLE_ACTION_RULES = [
   ["交", "提交"]
 ];
 
-const TITLE_NOUN_PATTERN = /(书面报告|文字稿|现状数据|中期汇报|框架|PPT|pptx|方案|底图|总图|问卷|数据|报告|文档|初稿|摘要|分析|材料|模型|结果|表格|清单|分工|纪要)/;
+const TITLE_NOUN_PATTERN = /(书面报告|文字稿|现状数据|中期汇报|框架|PPT|pptx|混合比例|占比|比例|方案|底图|总图|问卷|数据|报告|文档|初稿|摘要|分析|材料|模型|结果|表格|清单|分工|纪要|成果|说明书)/;
+
+function titleObjectFromContext(context) {
+  const text = String(context || "")
+    .replace(/^[^：:]{1,12}[：:]\s*/, "")
+    .replace(/^[\u4e00-\u9fa5]{2,4}[，,]\s*/, "")
+    .trim();
+  if (!text) return "";
+  const first = text.split(/[，,。；;]/).map(cleanTitleText).find(Boolean) || "";
+  const candidate = cleanTitleObject(
+    first
+      .replace(/(?:本周|这周|下周|下下周|今天|明天|后天|大后天|月底|月末|周[一二三四五六日天]|下?周[一二三四五六日天])[^，,。；;]*$/, "")
+      .replace(/(?:一|两|三|四|\d+)\s*(?:天|周|个月)(?:内|以内|之前|前)?[^，,。；;]*$/, "")
+      .replace(/(?:之前|以前|前|以内|内)\s*(?:给我|发我|交给我|同步给我|看看|看一下)?.*$/, "")
+      .replace(/(?:给我|发我|交给我|同步给我|看看|看一下).*$/, "")
+  );
+  if (!candidate || candidate.length < 2) return "";
+  if (TITLE_ACTION_RULES.some(([token]) => token === candidate)) return "";
+  return limitTitle(candidate);
+}
 
 function limitTitle(value) {
   let title = String(value || "")
@@ -247,7 +269,7 @@ function cleanTitleObject(value) {
     .replace(/(?:吧|啊|呀|呢|哈|了|一下|一份|给我|发我|交给我|同步给我|发群里|即可|就行|好吗|可以吗)+$/g, "")
     .replace(/^(?:把|将)/, "")
     .replace(/[，,。；;：:！!？?、\s]+/g, "")
-    .replace(/的(?=PPT|pptx|框架|数据|报告|方案|分工|纪要|清单|表格)/g, "")
+    .replace(/的(?=PPT|pptx|框架|数据|报告|方案|分工|纪要|清单|表格|混合比例|占比|比例|成果|说明书)/g, "")
     .replace(/^[的地得]+/, "")
     .trim();
 }
@@ -328,8 +350,12 @@ export function compactTaskTitle(value, context = "") {
   if (best) {
     let title = `${best.action.label}${best.object}`;
     if (!best.object && context) {
-      const noun = (String(context).match(TITLE_NOUN_PATTERN) || [])[0] || "";
-      if (noun && !title.includes(noun)) title += noun;
+      const contextualObject = titleObjectFromContext(context);
+      if (contextualObject) title += contextualObject;
+      else {
+        const noun = (String(context).match(TITLE_NOUN_PATTERN) || [])[0] || "";
+        if (noun && !title.includes(noun)) title += noun;
+      }
     }
     return limitTitle(title);
   }

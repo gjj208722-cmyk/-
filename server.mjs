@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { getScheduleState, normalizeTimeZone, parseOpenWindows, zonedDayKey } from "./lib/schedule.mjs";
+import { compactTaskTitle } from "./js/engine.js";
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 loadDotEnv(path.join(ROOT, ".env"));
@@ -657,6 +658,7 @@ function buildPrompt({ transcript, meetingDate, title, participants }) {
 5. 同一负责人、同一动作的重复表述合并。
 6. 输出 JSON 可被 JSON.parse 直接解析。
 7. 会议明确提到某项工作需要做、但负责人或时间未定（如“谁做？回头再分”），必须保留为任务，owner 写“待定”，due 写空字符串，confidence 写“needs”。
+8. title 必须是“动作 + 具体对象”，禁止只返回“提交 / 完成 / 更新 / 整理 / 确认”等裸动作；对象必须来自 sourceQuote 原文。
 
 原始转写：
 """
@@ -761,16 +763,17 @@ function normalizeAgentResult(parsed, meetingDate) {
   const tasks = Array.isArray(parsed?.tasks) ? parsed.tasks.map((task) => {
     const owner = String(task.owner || "待定").trim() || "待定";
     const due = normalizeDue(task.due);
+    const sourceQuote = String(task.sourceQuote || "").trim();
     let confidence = ["clear", "inferred", "needs"].includes(task.confidence) ? task.confidence : "clear";
     if (owner === "待定" || !due) confidence = "needs";
     return {
-      title: String(task.title || "").trim(),
+      title: compactTaskTitle(String(task.title || "").trim(), sourceQuote),
       owner,
       due,
       status: ["todo", "doing", "done"].includes(task.status) ? task.status : "todo",
       confidence,
       priority: ["high", "medium", "low"].includes(task.priority) ? task.priority : "medium",
-      sourceQuote: String(task.sourceQuote || "").trim(),
+      sourceQuote,
       sourceSpeaker: String(task.sourceSpeaker || "").trim(),
       sourceTime: String(task.sourceTime || "").trim()
     };

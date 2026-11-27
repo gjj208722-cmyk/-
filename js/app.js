@@ -49,8 +49,11 @@ let ui = {
   publicBusy: false,
   modal: null,
   pendingStatus: null,
+  pendingStatusSource: "table",
   lastProcessed: null,
-  chatBusy: false
+  chatBusy: false,
+  todoLoaded: false,
+  todoLoading: null
 };
 
 const $ = (selector, root = document) => root.querySelector(selector);
@@ -149,19 +152,21 @@ function mergeTodoRowsIntoTasks(tasks, metadataMeetings = []) {
     .map(([key, rows]) => {
       const local = localByKey.get(key) || null;
       const meetingId = local?.id || stableCozeMeetingId(key);
+      const localById = new Map((local?.tasks || []).map((task) => [String(task.id || task.cozeRecordId || "").trim(), task]));
       const localTasks = new Map((local?.tasks || []).map((task) => [String(task.title || "").trim(), task]));
       const meetingTasks = rows.map((row) => {
-        const previous = localTasks.get(String(row.title || "").trim());
+        const previous = localById.get(String(row.id || "").trim()) || localTasks.get(String(row.title || "").trim());
+        const sourceQuote = previous?.sourceQuote || row.sourceQuote || row.source_quote || "";
         return {
           id: row.id,
           cozeRecordId: row.id,
-          title: row.title,
+          title: compactTaskTitle(row.title, sourceQuote),
           owner: row.owner || "待定",
           due: row.due || "",
           status: row.status || "todo",
           confidence: previous?.confidence || (row.owner === "待定" || !row.due ? "needs" : "clear"),
           priority: row.priority || previous?.priority || "medium",
-          sourceQuote: previous?.sourceQuote || "",
+          sourceQuote,
           sourceSpeaker: previous?.sourceSpeaker || "",
           sourceTime: previous?.sourceTime || "",
           edited: Boolean(previous?.edited),
@@ -216,8 +221,24 @@ async function refreshTodoStateFromCoze({ preserveMeeting = null, selectMeetingK
   state.meetings = mergeTodoRowsIntoTasks(result.tasks, metadata);
   const selected = state.meetings.find((meeting) => todoMeetingKey(meeting.title, meeting.date) === nextKey);
   state.selectedMeetingId = selected?.id || state.meetings[0]?.id || null;
+  ui.todoLoaded = true;
   render();
   return result;
+}
+
+async function ensureTodoReady() {
+  if (!usingCozeTodo() || ui.todoLoaded) return;
+  if (!ui.todoLoading) {
+    ui.todoLoading = refreshTodoStateFromCoze()
+      .catch((error) => {
+        ui.todoLoaded = false;
+        throw error;
+      })
+      .finally(() => {
+        ui.todoLoading = null;
+      });
+  }
+  await ui.todoLoading;
 }
 
 async function refreshTodoStateAfterWrite(message) {
@@ -1266,20 +1287,24 @@ async function updateTaskStatus(taskId, status) {
   showToast(`《${found.task.title}》已更新为“${statusLabel(status)}”。`, "success");
 }
 
-function askStatusDone(taskId) {
+function askStatusDone(taskId, source = "table") {
   const found = findTask(taskId);
   if (!found || found.task.status === "done") return;
   ui.pendingStatus = taskId;
+  ui.pendingStatusSource = source;
   render();
   renderStatusConfirmModal(found.task);
 }
 
 function confirmStatusDone() {
   const taskId = ui.pendingStatus;
+  const source = ui.pendingStatusSource;
   if (!taskId) return;
   ui.pendingStatus = null;
+  ui.pendingStatusSource = "table";
   closeModal();
-  updateTaskStatus(taskId, "done");
+  if (source === "chat") confirmTaskDone(taskId);
+  else updateTaskStatus(taskId, "done");
 }
 
 async function confirmTaskDone(taskId) {
@@ -1365,12 +1390,127 @@ function closeDrawer() {
   renderDrawer();
 }
 
+function chatTaskList(tasks, overdue = false) {
+  const shown = tasks.slice(0, 12);
+  const more = tasks.length > shown.length ? `<div class="chat-more">仅显示前 ${shown.length} 条，共 ${tasks.length} 条。</div>` : "";
+  return `<ul>${shown.map((task) => `<li>${esc(task.title)} · ${esc(task.owner)} · ${task.due ? formatMonthDay(task.due) : "待定"}${overdue ? " · 已逾期" : ""}</li>`).join("")}</ul>${more}`;
+}
+
+function chatTaskKey(value) {
+  return String(value || "").replace(/[\s，,。；;：:！!？?、“”"'《》]/g, "");
+}
+
+function directCloseAnswer(text) {
+  const raw = String(text || "").trim();
+  if (!/(关闭|关掉|完成|标记为已完成|标记完成)/.test(raw)) return null;
+  if (/(所有|全部|这些|那些|批量|一起)/.test(raw)) {
+    return { html: "批量关单属于高风险操作。当前只允许一次关闭一条，请说出具体任务名。" };
+  }
+  const keyword = raw
+    .replace(/^(?:请|帮我|麻烦)?\s*/, "")
+    .replace(/^(?:把|将)\s*/, "")
+    .replace(/(?:已经|已)?(?:完成|做完了|弄完了|关掉了|关闭了)$/g, "")
+    .replace(/(?:标记为|设为|改成)?\s*(?:已完成|完成|关掉|关闭)/g, "")
+    .replace(/[“”"'《》\s，,。；;！!？?]/g, "")
+    .trim();
+  if (!keyword) return { html: "请告诉我要关闭哪条待办，例如“关闭 问卷数据”。" };
+  if (keyword.length < 2) return null;
+
+  const key = chatTaskKey(keyword);
+  const open = allTasks().filter((task) => task.status !== "done");
+  const matches = open.filter((task) => {
+    const title = chatTaskKey(task.title);
+    return title.includes(key) || key.includes(title) || chatTaskKey(task.sourceQuote).includes(key);
+  });
+  if (matches.length !== 1) return null;
+  const task = matches[0];
+  return {
+    html: `识别到你要关闭《${esc(task.title)}》。<br>确认后才会写入台账。`,
+    confirmTaskId: task.id,
+    confirmLabel: "确认关闭"
+  };
+}
+
+function directQueryAnswer(text) {
+  const value = String(text || "").trim();
+  if (!value) return null;
+  const today = new Date();
+  const open = allTasks().filter((task) => task.status !== "done");
+
+  if (/(逾期|过期|超期)/.test(value)) {
+    const list = open.filter((task) => isOverdue(task.due, today));
+    return { html: list.length ? `当前有 <strong>${list.length}</strong> 条逾期：${chatTaskList(list, true)}` : "当前没有逾期未完成的任务。" };
+  }
+
+  if (/(谁.*负责人|待定|没.*人|缺.*人|字段待补)/.test(value)) {
+    const list = open.filter((task) => task.owner === "待定" || !task.due);
+    return { html: list.length ? `有 <strong>${list.length}</strong> 条待补：${chatTaskList(list)}` : "目前没有负责人或截止时间待补的待办。" };
+  }
+
+  if (/(本周|这周|这星期|本周内)/.test(value) && /(哪些|什么|事情|待办|任务|安排|到期|截止|要做|要交)/.test(value)) {
+    const list = open.filter((task) => isThisWeek(task.due, today));
+    return { html: list.length ? `本周还有 <strong>${list.length}</strong> 条待办：${chatTaskList(list)}` : "本周没有到期未完成的待办。" };
+  }
+
+  if (/(今天|今日)/.test(value) && /(哪些|什么|事情|待办|任务|安排|到期|截止|要做|要交)/.test(value)) {
+    const day = formatDate(today);
+    const list = open.filter((task) => task.due === day);
+    return { html: list.length ? `今天有 <strong>${list.length}</strong> 条待办：${chatTaskList(list)}` : "今天没有到期的未完成待办。" };
+  }
+
+  const owners = [...new Set(allTasks().map((task) => task.owner).filter((owner) => owner && owner !== "待定"))];
+  const owner = owners.find((name) => value.includes(name));
+  if (owner && /(任务|负责|有什么|待办|安排|做)/.test(value)) {
+    const list = open.filter((task) => task.owner === owner);
+    return { html: list.length ? `${esc(owner)}当前有 <strong>${list.length}</strong> 条未完成：${chatTaskList(list)}` : `${esc(owner)}当前没有未完成任务。` };
+  }
+
+  if (/(周报|总结|概览|整体|进展|状态)/.test(value)) {
+    const stats = taskStats(state.meetings, today);
+    return { html: `当前共 <strong>${stats.total}</strong> 条任务：未完成 ${stats.open} 条，已完成 ${stats.done} 条，逾期 ${stats.overdue} 条，本周到期 ${stats.thisWeek} 条，字段待补 ${stats.pending} 条。` };
+  }
+
+  if (/(全部|所有|未完成|台账).*(任务|待办|清单|列表)|列出.*(任务|待办)/.test(value)) {
+    return { html: open.length ? `当前有 <strong>${open.length}</strong> 条未完成待办：${chatTaskList(open)}` : "当前没有未完成待办。" };
+  }
+
+  return null;
+}
+
 async function sendChat(prefill = "") {
   if (ui.chatBusy) return;
   const input = $("#chat-input");
   const text = String(prefill || input?.value || "").trim();
   if (!text) return;
   ui.chatMessages.push({ role: "user", text });
+  let loadingMessage = null;
+  if (usingCozeTodo() && !ui.todoLoaded) {
+    loadingMessage = { role: "assistant", html: "正在读取待办台账，马上回答你…" };
+    ui.chatMessages.push(loadingMessage);
+    ui.chatBusy = true;
+    renderDrawer();
+    try {
+      await ensureTodoReady();
+    } catch (error) {
+      Object.assign(loadingMessage, {
+        html: `台账暂时没有读取成功：${esc(error.message)}。请稍后重试。`
+      });
+      ui.chatBusy = false;
+      renderDrawer();
+      requestAnimationFrame(() => $("#chat-input")?.focus());
+      return;
+    }
+    ui.chatBusy = false;
+    const loadingIndex = ui.chatMessages.indexOf(loadingMessage);
+    if (loadingIndex >= 0) ui.chatMessages.splice(loadingIndex, 1);
+  }
+  const quick = directCloseAnswer(text) || directQueryAnswer(text);
+  if (quick) {
+    ui.chatMessages.push({ role: "assistant", ...quick });
+    renderDrawer();
+    requestAnimationFrame(() => $("#chat-input")?.focus());
+    return;
+  }
   if (!ui.health.agent) {
     const response = answerQuery(text, state.meetings, new Date());
     ui.chatMessages.push({ role: "assistant", ...response });
@@ -1396,7 +1536,7 @@ async function sendChat(prefill = "") {
         sourceQuote: task.sourceQuote
       }))
     });
-    Object.assign(pendingMessage, chatResponseFromAgent(result));
+    Object.assign(pendingMessage, chatResponseFromAgent(result, text));
   } catch (error) {
     Object.assign(pendingMessage, {
       html: `Coze 没有返回结果：${esc(error.message)}。本次没有修改任何 todo。`
@@ -1408,7 +1548,7 @@ async function sendChat(prefill = "") {
   }
 }
 
-function chatResponseFromAgent(result) {
+function chatResponseFromAgent(result, text) {
   const intent = String(result?.intent || "unknown");
   const reply = String(result?.reply || "").trim();
   if (intent === "close_task") {
@@ -1420,6 +1560,8 @@ function chatResponseFromAgent(result) {
       confirmLabel: "确认关闭"
     };
   }
+  const quick = directQueryAnswer(text);
+  if (quick) return quick;
   return { html: esc(reply || "我没有理解这个问题，可以说得更具体一些。") };
 }
 
@@ -1450,6 +1592,7 @@ function renderStatusConfirmModal(task) {
 
 function closeModal() {
   ui.pendingStatus = null;
+  ui.pendingStatusSource = "table";
   $("#modal-root").innerHTML = "";
 }
 
@@ -1605,7 +1748,7 @@ function handleClick(event) {
     "close-drawer": () => closeDrawer(),
     "send-chat": () => sendChat(),
     suggestion: () => sendChat(text),
-    "confirm-task": () => confirmTaskDone(id)
+    "confirm-task": () => askStatusDone(id, "chat")
   };
   actions[action]?.();
 }

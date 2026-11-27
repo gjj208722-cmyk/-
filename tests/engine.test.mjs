@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { answerQuery, buildMarkdown, buildMeetingResult, compactTaskTitle, extractTasks, formatDate, resolveChineseDate } from "../js/engine.js";
+import { answerQuery, buildMarkdown, buildMeetingResult, compactTaskTitle, extractTasks, formatDate, isThisWeek, resolveChineseDate } from "../js/engine.js";
 
 const anchor = "2026-10-14";
 
@@ -83,6 +83,10 @@ test("对话查询能唯一命中并给出关单确认", () => {
 test("日期格式化与会议日期切换", () => {
   assert.equal(formatDate(new Date(2026, 9, 14, 12)), "2026-10-14");
   assert.equal(resolveChineseDate("本周五前", "2026-10-21").date, "2026-10-23");
+  assert.equal(isThisWeek("2026-11-27", new Date(2026, 10, 27)), true);
+  assert.equal(isThisWeek("2026-11-29", new Date(2026, 10, 27)), true);
+  assert.equal(isThisWeek("2026-11-30", new Date(2026, 10, 27)), false);
+  assert.equal(isThisWeek("2026-12-02", new Date(2026, 10, 27)), false);
 });
 
 test("口语化短会能抽出明确分工并生成非空纪要", () => {
@@ -118,6 +122,7 @@ test("任务标题压缩为动作加对象，原文保持完整", () => {
   assert.equal(compactTaskTitle("确认版权问题 如果不行 我们换用免费数据"), "确认版权问题");
   assert.equal(compactTaskTitle("汇总中期汇报的 PPT 之前把框架搭出来"), "搭建中期汇报PPT框架");
   assert.equal(compactTaskTitle("接下来定中期汇报的分工。中期汇报是下下周三，也就是 10 月 28 号。"), "确定中期汇报分工");
+  assert.equal(compactTaskTitle("提交", "张伟：产业片区的混合比例，你自己再算几版，下周五前给我看看"), "提交产业片区混合比例");
   assert.match(compactTaskTitle("提交统筹 每个人把自己那部分的文字稿 我来汇总", "老师说要交一份 5000 字左右的书面报告"), /^(统筹|汇总)书面报告$/);
 
   const line = "张伟：李娜你做吧，你手头有现状数据，下周五之前给我。";
