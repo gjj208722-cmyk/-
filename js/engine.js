@@ -75,6 +75,14 @@ export function isThisWeek(due, today = new Date()) {
   return day >= start && day <= end;
 }
 
+export function isNextWeek(due, today = new Date()) {
+  if (!due) return false;
+  const day = toDate(due);
+  const start = addDays(startOfWeek(today), 7);
+  const end = addDays(start, 6);
+  return day >= start && day <= end;
+}
+
 export function resolveChineseDate(text, anchorValue = new Date()) {
   const source = String(text || "");
   const anchor = toDate(anchorValue);
@@ -747,9 +755,16 @@ export function answerQuery(query, meetings, today = new Date()) {
     };
   }
 
-  if (/(本周|这周)/.test(text) && /(到期|任务|截止)/.test(text)) {
+  if (/(本周|这周)/.test(text) && /(到期|任务|截止|哪些|什么|事情|待办|安排|呢)/.test(text)) {
     const list = open.filter((task) => isThisWeek(task.due, today));
     return { html: list.length ? `本周还有 <strong>${list.length}</strong> 条待办：<ul>${list.map((task) => `<li>${escapeHtml(task.title)} · ${escapeHtml(task.owner)} · ${formatMonthDay(task.due)}</li>`).join("")}</ul>` : "本周没有到期未完成的待办。" };
+  }
+
+  if (/(下周|下星期|下个星期)/.test(text) && /(到期|任务|截止|哪些|什么|事情|待办|安排|呢)/.test(text)) {
+    const list = open.filter((task) => isNextWeek(task.due, today));
+    const start = addDays(startOfWeek(today), 7);
+    const end = addDays(start, 6);
+    return { html: list.length ? `下周（${formatMonthDay(start)}–${formatMonthDay(end)}）有 <strong>${list.length}</strong> 条待办：<ul>${list.map((task) => `<li>${escapeHtml(task.title)} · ${escapeHtml(task.owner)} · ${formatMonthDay(task.due)}</li>`).join("")}</ul>` : `下周（${formatMonthDay(start)}–${formatMonthDay(end)}）没有到期未完成的待办。` };
   }
 
   if (/(逾期|过期|超期)/.test(text)) {

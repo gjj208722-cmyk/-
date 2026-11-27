@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { answerQuery, buildMarkdown, buildMeetingResult, compactTaskTitle, extractTasks, formatDate, isThisWeek, resolveChineseDate } from "../js/engine.js";
+import { answerQuery, buildMarkdown, buildMeetingResult, compactTaskTitle, extractTasks, formatDate, isNextWeek, isThisWeek, resolveChineseDate } from "../js/engine.js";
 
 const anchor = "2026-10-14";
 
@@ -87,6 +87,27 @@ test("日期格式化与会议日期切换", () => {
   assert.equal(isThisWeek("2026-11-29", new Date(2026, 10, 27)), true);
   assert.equal(isThisWeek("2026-11-30", new Date(2026, 10, 27)), false);
   assert.equal(isThisWeek("2026-12-02", new Date(2026, 10, 27)), false);
+  assert.equal(isNextWeek("2026-11-29", new Date(2026, 10, 27)), false);
+  assert.equal(isNextWeek("2026-11-30", new Date(2026, 10, 27)), true);
+  assert.equal(isNextWeek("2026-12-06", new Date(2026, 10, 27)), true);
+  assert.equal(isNextWeek("2026-12-07", new Date(2026, 10, 27)), false);
+});
+
+test("下周呢按自然周返回待办，不按未来7天猜", () => {
+  const meetings = [{
+    id: "m-next-week",
+    title: "下周待办",
+    date: "2026-11-27",
+    tasks: [
+      { id: "t-this", title: "本周任务", owner: "李娜", due: "2026-11-29", status: "todo" },
+      { id: "t-next", title: "下周任务", owner: "王强", due: "2026-12-02", status: "todo" },
+      { id: "t-later", title: "再下周任务", owner: "赵敏", due: "2026-12-07", status: "todo" }
+    ]
+  }];
+  const result = answerQuery("下周呢", meetings, new Date(2026, 10, 27));
+  assert.match(result.html, /11月30日–12月6日/);
+  assert.match(result.html, /下周任务/);
+  assert.doesNotMatch(result.html, /本周任务|再下周任务/);
 });
 
 test("口语化短会能抽出明确分工并生成非空纪要", () => {

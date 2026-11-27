@@ -12,6 +12,7 @@ import {
   formatDate,
   formatDisplayDate,
   formatMonthDay,
+  isNextWeek,
   isOverdue,
   isThisWeek,
   makeId,
@@ -1447,9 +1448,19 @@ function directQueryAnswer(text) {
     return { html: list.length ? `有 <strong>${list.length}</strong> 条待补：${chatTaskList(list)}` : "目前没有负责人或截止时间待补的待办。" };
   }
 
-  if (/(本周|这周|这星期|本周内)/.test(value) && /(哪些|什么|事情|待办|任务|安排|到期|截止|要做|要交)/.test(value)) {
+  const asksTaskList = /(哪些|什么|事情|待办|任务|安排|到期|截止|要做|要交|呢|[?？])/.test(value);
+
+  if (/(本周|这周|这星期|本周内)/.test(value) && asksTaskList) {
     const list = open.filter((task) => isThisWeek(task.due, today));
     return { html: list.length ? `本周还有 <strong>${list.length}</strong> 条待办：${chatTaskList(list)}` : "本周没有到期未完成的待办。" };
+  }
+
+  if (/(下周|下星期|下个星期)/.test(value) && asksTaskList) {
+    const list = open.filter((task) => isNextWeek(task.due, today));
+    const start = addDays(startOfWeek(today), 7);
+    const end = addDays(start, 6);
+    const range = `${formatMonthDay(start)}–${formatMonthDay(end)}`;
+    return { html: list.length ? `下周（${range}）有 <strong>${list.length}</strong> 条待办：${chatTaskList(list)}` : `下周（${range}）没有到期未完成的待办。` };
   }
 
   if (/(今天|今日)/.test(value) && /(哪些|什么|事情|待办|任务|安排|到期|截止|要做|要交)/.test(value)) {
