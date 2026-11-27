@@ -1,6 +1,6 @@
 import http from "node:http";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { readFile, stat } from "node:fs/promises";
+import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,7 +12,15 @@ const PORT = Number(process.env.PORT || 4173);
 const COZE_API_BASE = (process.env.COZE_API_BASE || "https://api.coze.cn").replace(/\/$/, "");
 const COZE_API_TOKEN = process.env.COZE_API_TOKEN || "";
 const COZE_BOT_ID = process.env.COZE_BOT_ID || "";
-const AGENT_CONFIGURED = Boolean(COZE_API_TOKEN && COZE_BOT_ID);
+const COZE_CHAT_BOT_ID = process.env.COZE_CHAT_BOT_ID || COZE_BOT_ID;
+const COZE_TODO_DATABASE_ID = process.env.COZE_TODO_DATABASE_ID || "7696819983195865126";
+const COZE_TODO_CONNECTOR_ID = process.env.COZE_TODO_CONNECTOR_ID || "0";
+const COZE_TODO_CONNECTOR_UID = process.env.COZE_TODO_CONNECTOR_UID || "3453988721667920";
+const AGENT_READY = Boolean(COZE_API_TOKEN && COZE_BOT_ID);
+const CHAT_READY = Boolean(COZE_API_TOKEN && COZE_CHAT_BOT_ID);
+const TODO_DB_READY = Boolean(COZE_API_TOKEN && COZE_TODO_DATABASE_ID);
+const TODO_STORE_FILE = path.join(ROOT, "data", "todos.json");
+
 const PUBLIC_AGENT_ENABLED = process.env.PUBLIC_AGENT_ENABLED === "true";
 const ADMIN_AGENT_KEY = process.env.ADMIN_AGENT_KEY || "";
 const ADMIN_BOOTSTRAP_KEY_HASH = "2ca7e4a6e46552325872046be7aca89afdf5dc07cfc809d488dd19d6e9f86953";
@@ -72,7 +80,30 @@ const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
     if (url.pathname === "/api/health") return health(req, res);
-    if (url.pathname === "/api/agent" && req.method === "POST") return agent(req, res);
+    if (url.pathname === "/api/agent" && req.method === "POST") {
+      if (!consumeAgentAccess(req, res)) return;
+      return agent(req, res);
+    }
+    if (url.pathname === "/api/chat" && req.method === "POST") {
+      if (!consumeAgentAccess(req, res)) return;
+      return chat(req, res);
+    }
+    if (url.pathname === "/api/todos" && req.method === "GET") {
+      if (!authorizeTodoAccess(req, res)) return;
+      return listCozeTodos(res);
+    }
+    if (url.pathname === "/api/todos/sync" && req.method === "POST") {
+      if (!authorizeTodoAccess(req, res)) return;
+      return syncCozeTodos(req, res);
+    }
+    if (url.pathname === "/api/todos/task" && req.method === "POST") {
+      if (!authorizeTodoAccess(req, res)) return;
+      return updateCozeTodoTask(req, res);
+    }
+    if (url.pathname === "/api/todos/task-status" && req.method === "POST") {
+      if (!authorizeTodoAccess(req, res)) return;
+      return updateCozeTodoStatus(req, res);
+    }
     if (url.pathname === "/api/admin/login" && req.method === "POST") return adminLogin(req, res);
     if (url.pathname === "/api/admin/logout" && req.method === "POST") return adminLogout(req, res);
     if (url.pathname === "/api/admin/public-agent" && req.method === "POST") return adminPublicAgent(req, res);
@@ -89,38 +120,31 @@ function health(req, res) {
   const adminSession = hasAdminSession(req);
   const schedule = publicSchedule();
   const publicReady = schedule.open && schedule.quotaAvailable;
-  const agentReady = AGENT_CONFIGURED && (adminSession || publicReady);
+  const agentReady = AGENT_READY && TODO_DB_READY && (adminSession || publicReady);
   let reason;
-  if (!AGENT_CONFIGURED) {
+  if (!AGENT_READY) {
     reason = "未配置 COZE_API_TOKEN / COZE_BOT_ID，当前使用本地演示引擎。";
+  } else if (!TODO_DB_READY) {
+    reason = "Coze Agent 已配置，但 todo 扣子数据库不可用；为避免页面成功但数据库没写入，Agent 已停用。";
   } else if (adminSession) {
-    reason = "管理员会话已连接，当前浏览器可临时调用 Coze Agent。";
-  } else if (schedule.manualOpen) {
-    reason = schedule.quotaAvailable
-      ? "管理员已手动开放所有人调用。"
-      : "管理员已手动开放，但今日公开调用额度已用完。";
-  } else if (!PUBLIC_AGENT_ENABLED) {
-    reason = ADMIN_KEY_CONFIGURED
-      ? "远程 Agent 已锁定；仅管理员可临时解锁。"
-      : "远程 Agent 已关闭，当前使用本地演示引擎。";
-  } else if (!schedule.windows.length) {
-    reason = "已启用定时开放，但尚未配置开放时段，当前使用本地演示引擎。";
+    reason = "管理员会话已连接，当前浏览器可调用 Coze 并写入 todo 扣子数据库。";
   } else if (!schedule.open) {
-    reason = schedule.nextOpenAt
-      ? `Agent 当前未开放；下次开放：${schedule.nextOpenAt}。`
-      : "Agent 当前未开放，且没有后续开放时段。";
+    reason = schedule.nextOpenAt ? `Agent 当前未开放；下次开放：${schedule.nextOpenAt}。` : "远程 Agent 已锁定：当前不在开放时段。";
   } else if (!schedule.quotaAvailable) {
     reason = "今日公开调用额度已用完，当前使用本地演示引擎。";
   } else {
-    reason = "Agent 正在定时开放，访客可直接调用。";
+    reason = "Agent 当前开放，整理结果会写入 todo 扣子数据库。";
   }
   return json(res, 200, {
     ok: true,
     mode: agentReady ? "coze" : "demo",
     agent: agentReady,
+    chatAgent: CHAT_READY && agentReady,
+    todoStore: TODO_DB_READY,
+    todoStoreKind: TODO_DB_READY ? "coze-database" : "none",
     provider: agentReady ? "coze" : "local",
-    adminLocked: Boolean(AGENT_CONFIGURED && ADMIN_KEY_CONFIGURED && !agentReady),
-    adminEnabled: Boolean(AGENT_CONFIGURED && ADMIN_KEY_CONFIGURED),
+    adminLocked: Boolean(AGENT_READY && ADMIN_KEY_CONFIGURED && !agentReady),
+    adminEnabled: Boolean(AGENT_READY && ADMIN_KEY_CONFIGURED),
     adminSession,
     publicOpen: schedule.open,
     publicQuotaAvailable: schedule.quotaAvailable,
@@ -131,73 +155,44 @@ function health(req, res) {
   });
 }
 
-async function agent(req, res) {
-  if (!AGENT_CONFIGURED) {
-    return json(res, 503, {
-      ok: false,
-      error: "Agent 未配置：请设置 COZE_API_TOKEN 和 COZE_BOT_ID 后重启服务。"
-    });
+function consumeAgentAccess(req, res) {
+  if (!AGENT_READY) {
+    json(res, 503, { ok: false, error: "Agent 未配置：请设置 COZE_API_TOKEN 和 COZE_BOT_ID。" });
+    return false;
   }
-  const adminSession = hasAdminSession(req);
+  if (hasAdminSession(req)) return true;
+  const quota = consumePublicAgentQuota(clientIp(req));
+  if (!quota.ok) {
+    json(res, quota.status, { ok: false, error: quota.error, schedule: quota.schedule });
+    return false;
+  }
+  return true;
+}
+
+function authorizeTodoAccess(req, res) {
+  if (!AGENT_READY) {
+    json(res, 503, { ok: false, error: "Agent 未配置。" });
+    return false;
+  }
+  if (!TODO_DB_READY) {
+    json(res, 503, { ok: false, error: "todo 扣子数据库未配置。" });
+    return false;
+  }
+  if (hasAdminSession(req)) return true;
   const schedule = publicSchedule();
-  if (!adminSession && !schedule.open) {
-    return json(res, 403, {
+  if (!schedule.open) {
+    json(res, 403, {
       ok: false,
-      error: schedule.nextOpenAt
-        ? `Agent 当前未开放；下次开放：${schedule.nextOpenAt}。`
-        : "远程 Agent 已锁定：当前不在开放时段。",
+      error: schedule.nextOpenAt ? `Agent 当前未开放；下次开放：${schedule.nextOpenAt}。` : "远程 Agent 已锁定。",
       schedule
     });
+    return false;
   }
-
-  let body;
-  try {
-    body = await readJsonBody(req);
-  } catch (error) {
-    return json(res, 400, { ok: false, error: error.message });
-  }
-
-  const transcript = String(body.transcript || "").trim();
-  const meetingDate = String(body.meetingDate || "").trim();
-  if (!transcript) return json(res, 400, { ok: false, error: "transcript 不能为空" });
-  if (transcript.length > 60000) return json(res, 413, { ok: false, error: "单次转写过长，请按 90 分钟以内切分后重试。" });
-
-  if (!adminSession) {
-    const quota = consumePublicAgentQuota(clientIp(req));
-    if (!quota.ok) {
-      return json(res, quota.status, { ok: false, error: quota.error, schedule: quota.schedule });
-    }
-  }
-
-  const prompt = buildPrompt({
-    transcript,
-    meetingDate,
-    title: String(body.title || "").trim(),
-    participants: Array.isArray(body.participants) ? body.participants : []
-  });
-
-  try {
-    const content = await callCoze(prompt);
-    const parsed = parseAgentJson(content);
-    return json(res, 200, {
-      ok: true,
-      provider: "coze",
-      meeting: normalizeAgentResult(parsed, meetingDate),
-      meta: { rawLength: content.length }
-    });
-  } catch (error) {
-    console.error("Coze agent error:", error.message);
-    return json(res, 502, {
-      ok: false,
-      error: "Coze Agent 调用失败",
-      detail: error.message,
-      raw: error.raw ? String(error.raw).slice(0, 3000) : undefined
-    });
-  }
+  return true;
 }
 
 async function adminLogin(req, res) {
-  if (!AGENT_CONFIGURED || !ADMIN_KEY_CONFIGURED) {
+  if (!AGENT_READY || !ADMIN_KEY_CONFIGURED) {
     return json(res, 503, { ok: false, error: "管理员解锁尚未配置。" });
   }
   if (!isSameOrigin(req)) {
@@ -233,7 +228,7 @@ function adminLogout(req, res) {
 }
 
 async function adminPublicAgent(req, res) {
-  if (!AGENT_CONFIGURED) {
+  if (!AGENT_READY) {
     return json(res, 503, { ok: false, error: "Agent 尚未配置。" });
   }
   if (!hasAdminSession(req)) {
@@ -403,6 +398,226 @@ function isSameOrigin(req) {
   }
 }
 
+async function agent(req, res) {
+  if (!AGENT_READY) {
+    return json(res, 503, {
+      ok: false,
+      error: "Agent 未配置：请设置 COZE_API_TOKEN 和 COZE_BOT_ID 后重启服务。"
+    });
+  }
+
+  let body;
+  try {
+    body = await readJsonBody(req);
+  } catch (error) {
+    return json(res, 400, { ok: false, error: error.message });
+  }
+
+  const transcript = String(body.transcript || "").trim();
+  const meetingDate = String(body.meetingDate || "").trim();
+  if (!transcript) return json(res, 400, { ok: false, error: "transcript 不能为空" });
+  if (transcript.length > 60000) return json(res, 413, { ok: false, error: "单次转写过长，请按 90 分钟以内切分后重试。" });
+
+  const prompt = buildPrompt({
+    transcript,
+    meetingDate,
+    title: String(body.title || "").trim(),
+    participants: Array.isArray(body.participants) ? body.participants : []
+  });
+
+  try {
+    const content = await callCoze(prompt);
+    const parsed = parseAgentJson(content);
+    return json(res, 200, {
+      ok: true,
+      provider: "coze",
+      meeting: normalizeAgentResult(parsed, meetingDate),
+      meta: { rawLength: content.length }
+    });
+  } catch (error) {
+    console.error("Coze agent error:", error.message);
+    return json(res, 502, {
+      ok: false,
+      error: "Coze Agent 调用失败",
+      detail: error.message,
+      raw: error.raw ? String(error.raw).slice(0, 3000) : undefined
+    });
+  }
+}
+
+async function chat(req, res) {
+  if (!CHAT_READY) {
+    return json(res, 503, {
+      ok: false,
+      error: "对话 Agent 未配置：请设置 COZE_API_TOKEN 和 COZE_CHAT_BOT_ID（未设置时复用 COZE_BOT_ID）。"
+    });
+  }
+
+  let body;
+  try {
+    body = await readJsonBody(req);
+  } catch (error) {
+    return json(res, 400, { ok: false, error: error.message });
+  }
+
+  const message = String(body.message || "").trim();
+  if (!message) return json(res, 400, { ok: false, error: "message 不能为空" });
+  if (message.length > 4000) return json(res, 413, { ok: false, error: "单条问题过长，请压缩到 4000 字以内。" });
+
+  const tasks = (Array.isArray(body.tasks) ? body.tasks : [])
+    .slice(0, 300)
+    .map(normalizeChatTask)
+    .filter((task) => task.id && task.title);
+
+  const started = Date.now();
+  try {
+    const content = await callCoze(buildChatPrompt(message, tasks), COZE_CHAT_BOT_ID, { expectJson: true });
+    const analysis = normalizeChatAnalysis(parseAgentJson(content), tasks);
+
+    const asksBatch = /(所有|全部|这些|那些|批量|一起)/.test(message) && /(关闭|关掉|完成|标记)/.test(message);
+    if (analysis.intent === "close_task" && asksBatch) {
+      return json(res, 200, {
+        ok: true,
+        provider: "coze",
+        intent: "blocked",
+        reply: "批量关单属于高风险操作。当前只允许一次关闭一条，请说出具体任务名。",
+        taskId: null,
+        task: null,
+        meta: { latencyMs: Date.now() - started, modelIntent: analysis.intent }
+      });
+    }
+
+    if (analysis.intent === "close_task") {
+      const task = analysis.taskId ? tasks.find((item) => item.id === analysis.taskId) : null;
+      if (!task) {
+        return json(res, 200, {
+          ok: true,
+          provider: "coze",
+          intent: "unknown",
+          reply: "Coze 没有返回台账中存在的唯一任务 ID，因此没有执行关单。请说出更具体的任务名。",
+          taskId: null,
+          task: null,
+          meta: { latencyMs: Date.now() - started, modelIntent: analysis.intent }
+        });
+      }
+      if (task.status === "done") {
+        return json(res, 200, {
+          ok: true,
+          provider: "coze",
+          intent: "blocked",
+          reply: `《${task.title}》已经是完成状态，没有重复写入。`,
+          taskId: task.id,
+          task,
+          meta: { latencyMs: Date.now() - started, modelIntent: analysis.intent }
+        });
+      }
+      return json(res, 200, {
+        ok: true,
+        provider: "coze",
+        intent: "close_task",
+        reply: `Coze 识别到你要关闭《${task.title}》。确认后才会写入台账。`,
+        taskId: task.id,
+        task,
+        meta: { latencyMs: Date.now() - started, modelIntent: analysis.intent }
+      });
+    }
+
+    return json(res, 200, {
+      ok: true,
+      provider: "coze",
+      intent: analysis.intent,
+      reply: analysis.reply,
+      owner: analysis.owner,
+      taskId: analysis.taskId || null,
+      task: analysis.taskId ? tasks.find((item) => item.id === analysis.taskId) || null : null,
+      meta: { latencyMs: Date.now() - started, modelIntent: analysis.intent }
+    });
+  } catch (error) {
+    console.error("Coze chat error:", error.message);
+    return json(res, 502, {
+      ok: false,
+      error: "Coze 对话 Agent 调用失败",
+      detail: error.message,
+      raw: error.raw ? String(error.raw).slice(0, 2000) : undefined
+    });
+  }
+}
+
+function buildChatPrompt(message, tasks) {
+  const today = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Shanghai",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).format(new Date());
+  const snapshot = JSON.stringify(tasks, null, 0);
+  return `你是“会议行动助手”的执行层意图识别 Agent。你负责理解用户自然语言，但不直接执行写入。只输出一个合法 JSON 对象，不要 Markdown、代码围栏或解释。
+
+当前日期（Asia/Shanghai）：${today}
+当前 todo 台账（唯一数据源）：
+${snapshot}
+
+输出结构：
+{
+  "intent": "query_tasks | query_owner | query_overdue | query_pending | query_due_week | summary | close_task | blocked | help | unknown",
+  "task_id": "close_task 时必须从台账选择一个真实 id，否则空字符串",
+  "owner": "query_owner 时的负责人姓名，否则空字符串",
+  "reply": "一句简短中文说明，不要声称已经完成写入"
+}
+
+判定规则：
+1. 按语义理解，不要只做关键词匹配。例如“报告格式已经统一”表示用户要求关闭语义相近的《统一报告格式》任务。
+2. close_task 只能选择唯一一条 task_id。找不到或多条可能时，intent 返回 blocked 或 unknown，task_id 留空。
+3. “关闭所有 / 全部完成 / 批量关单”必须返回 blocked，不能选择任意一条。
+4. 用户问某人负责什么：query_owner，并填写 owner；问逾期：query_overdue；问本周：query_due_week；问缺负责人或截止时间：query_pending；问整体进展：summary；泛问任务：query_tasks。
+5. 绝对不能编造台账中不存在的任务、负责人或日期。
+6. 对写操作，reply 只能表达“已识别 / 等待确认”，不能表达“已经完成”。
+7. 输出必须能被 JSON.parse 直接解析。
+
+用户原话：
+"""
+${message}
+"""`;
+}
+
+function normalizeChatTask(task) {
+  const status = ["todo", "doing", "done"].includes(task?.status) ? task.status : "todo";
+  return {
+    id: String(task?.id || "").trim(),
+    title: String(task?.title || "").trim().slice(0, 120),
+    owner: String(task?.owner || "待定").trim().slice(0, 40) || "待定",
+    due: /^\d{4}-\d{2}-\d{2}$/.test(String(task?.due || "")) ? String(task.due) : "",
+    status,
+    meetingTitle: String(task?.meetingTitle || "").trim().slice(0, 120),
+    sourceQuote: String(task?.sourceQuote || "").trim().slice(0, 240)
+  };
+}
+
+function normalizeChatAnalysis(parsed, tasks) {
+  const allowed = new Set([
+    "query_tasks",
+    "query_owner",
+    "query_overdue",
+    "query_pending",
+    "query_due_week",
+    "summary",
+    "close_task",
+    "blocked",
+    "help",
+    "unknown"
+  ]);
+  const intent = allowed.has(parsed?.intent) ? parsed.intent : "unknown";
+  const taskId = String(parsed?.task_id || "").trim();
+  const owner = String(parsed?.owner || "").trim();
+  const knownOwners = new Set(tasks.map((task) => task.owner).filter(Boolean));
+  return {
+    intent,
+    taskId: tasks.some((task) => task.id === taskId) ? taskId : "",
+    owner: knownOwners.has(owner) ? owner : "",
+    reply: String(parsed?.reply || "").trim().slice(0, 500)
+  };
+}
+
 function buildPrompt({ transcript, meetingDate, title, participants }) {
   return `你是“会议行动助手”的结构化抽取节点。只输出一个合法 JSON 对象，不要 Markdown、代码围栏或解释。
 
@@ -449,7 +664,7 @@ ${transcript}
 """`;
 }
 
-async function callCoze(prompt) {
+async function callCoze(prompt, botId = COZE_BOT_ID, options = {}) {
   const created = await fetchJson(`${COZE_API_BASE}/v3/chat`, {
     method: "POST",
     headers: {
@@ -457,7 +672,7 @@ async function callCoze(prompt) {
       "Content-Type": "application/json"
     },
     body: JSON.stringify({
-      bot_id: COZE_BOT_ID,
+      bot_id: botId,
       user_id: "meeting-action-agent-web",
       stream: false,
       additional_messages: [{ role: "user", content: prompt, content_type: "text" }]
@@ -495,7 +710,21 @@ async function callCoze(prompt) {
     .filter((message) => message.role === "assistant")
     .map((message) => normalizeMessageContent(message.content))
     .filter(Boolean);
-  const content = answers.at(-1) || fallback.at(-1) || "";
+  let content = "";
+  if (options.expectJson) {
+    for (const candidate of [...answers].reverse()) {
+      try {
+        const parsed = parseAgentJson(candidate);
+        if (parsed && typeof parsed === "object") {
+          content = candidate;
+          break;
+        }
+      } catch {
+        // Keep looking for the actual JSON answer.
+      }
+    }
+  }
+  if (!content) content = answers.at(-1) || fallback.at(-1) || "";
   if (!content) throw new Error("Coze 没有返回 assistant answer");
   return content;
 }
@@ -566,6 +795,540 @@ function normalizeDue(value) {
 
 function toStringArray(value) {
   return Array.isArray(value) ? value.map((item) => String(item || "").trim()).filter(Boolean) : [];
+}
+
+async function listTodos(res) {
+  const store = await readTodoStore();
+  const tasks = store.meetings.flatMap((meeting) => (meeting.tasks || []).map((task) => ({
+    ...task,
+    meetingTitle: meeting.title,
+    meetingDate: meeting.date
+  })));
+  return json(res, 200, {
+    ok: true,
+    version: store.version,
+    revision: store.revision,
+    updatedAt: store.updatedAt,
+    meetingCount: store.meetings.length,
+    taskCount: tasks.length,
+    openCount: tasks.filter((task) => task.status !== "done").length,
+    doneCount: tasks.filter((task) => task.status === "done").length,
+    tasks
+  });
+}
+
+async function syncTodos(req, res) {
+  let body;
+  try {
+    body = await readJsonBody(req);
+  } catch (error) {
+    return json(res, 400, { ok: false, error: error.message });
+  }
+  if (!Array.isArray(body.meetings)) return json(res, 400, { ok: false, error: "meetings 必须是数组" });
+
+  const expectedTaskCount = body.meetings.reduce((sum, meeting) => sum + (Array.isArray(meeting?.tasks) ? meeting.tasks.length : 0), 0);
+  const meetings = body.meetings.slice(0, 200).map(normalizeStoredMeeting).filter(Boolean);
+  const storedTaskCount = meetings.reduce((sum, meeting) => sum + meeting.tasks.length, 0);
+  if (storedTaskCount !== expectedTaskCount) {
+    return json(res, 422, {
+      ok: false,
+      error: "todo 台账写入前校验失败：应写入行数与可写行数不一致。",
+      expectedTaskCount,
+      storedTaskCount
+    });
+  }
+
+  const current = await readTodoStore();
+  const store = {
+    version: 1,
+    revision: current.revision + 1,
+    updatedAt: new Date().toISOString(),
+    meetings
+  };
+  await writeTodoStore(store);
+  return json(res, 200, {
+    ok: true,
+    receipt: {
+      revision: store.revision,
+      writtenAt: store.updatedAt,
+      expectedTaskCount,
+      storedTaskCount,
+      meetingCount: meetings.length
+    }
+  });
+}
+
+async function updateTodoStatus(req, res) {
+  let body;
+  try {
+    body = await readJsonBody(req);
+  } catch (error) {
+    return json(res, 400, { ok: false, error: error.message });
+  }
+  const taskId = String(body.taskId || "").trim();
+  const status = String(body.status || "").trim();
+  if (!taskId) return json(res, 400, { ok: false, error: "taskId 不能为空" });
+  if (!["todo", "doing", "done"].includes(status)) return json(res, 400, { ok: false, error: "status 不合法" });
+
+  const store = await readTodoStore();
+  let target = null;
+  let targetMeeting = null;
+  for (const meeting of store.meetings) {
+    const task = (meeting.tasks || []).find((item) => item.id === taskId);
+    if (task) {
+      target = task;
+      targetMeeting = meeting;
+      break;
+    }
+  }
+  if (!target) {
+    return json(res, 404, {
+      ok: false,
+      error: "todo 台账中不存在该任务，未写入任何状态。请先同步台账后重试。",
+      taskId
+    });
+  }
+
+  const previousStatus = target.status;
+  target.status = status;
+  target.updatedAt = new Date().toISOString();
+  targetMeeting.confirmed = true;
+  store.revision += 1;
+  store.updatedAt = new Date().toISOString();
+  await writeTodoStore(store);
+  return json(res, 200, {
+    ok: true,
+    receipt: {
+      revision: store.revision,
+      writtenAt: store.updatedAt,
+      taskId,
+      previousStatus,
+      status,
+      updatedRows: 1
+    }
+  });
+}
+
+async function readTodoStore() {
+  try {
+    const text = await readFile(TODO_STORE_FILE, "utf8");
+    const parsed = JSON.parse(text);
+    if (!Array.isArray(parsed?.meetings)) throw new Error("todo store schema invalid");
+    return {
+      version: 1,
+      revision: Number(parsed.revision || 0),
+      updatedAt: String(parsed.updatedAt || ""),
+      meetings: parsed.meetings
+    };
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      return { version: 1, revision: 0, updatedAt: "", meetings: [] };
+    }
+    throw error;
+  }
+}
+
+async function writeTodoStore(store) {
+  await mkdir(path.dirname(TODO_STORE_FILE), { recursive: true });
+  const temp = `${TODO_STORE_FILE}.${process.pid}.tmp`;
+  const body = JSON.stringify(store, null, 2);
+  await writeFile(temp, body, "utf8");
+  await rename(temp, TODO_STORE_FILE);
+}
+
+async function listCozeTodos(res) {
+  if (!TODO_DB_READY) {
+    return json(res, 503, {
+      ok: false,
+      error: "todo 扣子数据库未配置：请设置 COZE_TODO_DATABASE_ID。"
+    });
+  }
+
+  try {
+    const rows = await queryCozeTodoRows();
+    const tasks = rows.map(normalizeCozeTodoRow).filter(Boolean);
+    return json(res, 200, {
+      ok: true,
+      source: "coze-database",
+      databaseId: COZE_TODO_DATABASE_ID,
+      totalCount: tasks.length,
+      openCount: tasks.filter((task) => task.status !== "done").length,
+      doneCount: tasks.filter((task) => task.status === "done").length,
+      tasks
+    });
+  } catch (error) {
+    console.error("Coze todo query failed:", error.message);
+    return json(res, 502, {
+      ok: false,
+      error: "读取 Coze todo 扣子数据库失败",
+      detail: error.message
+    });
+  }
+}
+
+async function syncCozeTodos(req, res) {
+  if (!TODO_DB_READY) {
+    return json(res, 503, {
+      ok: false,
+      error: "todo 扣子数据库未配置：请设置 COZE_TODO_DATABASE_ID。"
+    });
+  }
+
+  let body;
+  try {
+    body = await readJsonBody(req);
+  } catch (error) {
+    return json(res, 400, { ok: false, error: error.message });
+  }
+
+  const supplied = Array.isArray(body.meetings) ? body.meetings : body.meeting ? [body.meeting] : [];
+  if (!supplied.length) return json(res, 400, { ok: false, error: "meeting 或 meetings 不能为空" });
+
+  const expectedTaskCount = supplied.reduce(
+    (sum, meeting) => sum + (Array.isArray(meeting?.tasks) ? meeting.tasks.length : 0),
+    0
+  );
+  const meetings = supplied.slice(0, 200).map(normalizeStoredMeeting).filter(Boolean);
+  const requestedTasks = meetings.flatMap((meeting) =>
+    meeting.tasks.map((task) => ({
+      meeting,
+      task,
+      key: cozeTodoKey({
+        meeting: meeting.title,
+        createdAt: meeting.date,
+        task: task.title,
+        owner: task.owner,
+        due: task.due
+      })
+    }))
+  );
+
+  if (requestedTasks.length !== expectedTaskCount) {
+    return json(res, 422, {
+      ok: false,
+      error: "todo 扣子数据库写入前校验失败：应写入行数与可写行数不一致。",
+      expectedTaskCount,
+      storedTaskCount: requestedTasks.length
+    });
+  }
+
+  try {
+    const beforeRows = await queryCozeTodoRows();
+    const existingKeys = new Set(beforeRows.map(normalizeCozeTodoRow).filter(Boolean).map((task) => cozeTodoKey(task)));
+    const pendingRows = [];
+    const seen = new Set();
+
+    for (const item of requestedTasks) {
+      if (existingKeys.has(item.key) || seen.has(item.key)) continue;
+      seen.add(item.key);
+      pendingRows.push({
+        task: item.task.title.slice(0, 240),
+        owner: (item.task.owner || "待定").slice(0, 60) || "待定",
+        due: /^\d{4}-\d{2}-\d{2}$/.test(item.task.due || "") ? item.task.due : "",
+        priority: ["high", "medium", "low"].includes(item.task.priority) ? item.task.priority : "medium",
+        status: cozeStatusFromLocal(item.task.status),
+        meeting: item.meeting.title.slice(0, 200),
+        doc_url: "",
+        created_at: /^\d{4}-\d{2}-\d{2}$/.test(item.meeting.date || "") ? item.meeting.date : todayInShanghai()
+      });
+    }
+
+    let affectedRows = 0;
+    if (pendingRows.length) {
+      const payload = {
+        ...cozeConnectorFields(),
+        insert_rows: pendingRows,
+        is_async: false
+      };
+      const inserted = await fetchJson(`${COZE_API_BASE}/v1/databases/${COZE_TODO_DATABASE_ID}/records`, {
+        method: "POST",
+        headers: cozeJsonHeaders(),
+        body: JSON.stringify(payload)
+      });
+      if (inserted.code && inserted.code !== 0) throw new Error(inserted.msg || `插入失败：${inserted.code}`);
+      affectedRows = Number(inserted.data?.affected_rows || pendingRows.length);
+    }
+
+    const afterRows = await queryCozeTodoRows();
+    const afterTasks = afterRows.map(normalizeCozeTodoRow).filter(Boolean);
+    const afterKeys = new Set(afterTasks.map((task) => cozeTodoKey(task)));
+    const missing = requestedTasks.filter((item) => !afterKeys.has(item.key));
+    if (missing.length) {
+      throw new Error(`写入后回查缺少 ${missing.length} 条记录，未确认写入成功`);
+    }
+
+    const storedTaskCount = requestedTasks.length;
+    return json(res, 200, {
+      ok: true,
+      source: "coze-database",
+      receipt: {
+        writtenAt: new Date().toISOString(),
+        expectedTaskCount,
+        storedTaskCount,
+        insertedRows: affectedRows,
+        skippedRows: pendingRows.length ? Math.max(0, storedTaskCount - affectedRows) : storedTaskCount,
+        meetingCount: meetings.length,
+        verified: true
+      },
+      tasks: afterTasks
+    });
+  } catch (error) {
+    console.error("Coze todo sync failed:", error.message);
+    return json(res, 502, {
+      ok: false,
+      error: "写入 Coze todo 扣子数据库失败",
+      detail: error.message
+    });
+  }
+}
+
+async function updateCozeTodoStatus(req, res) {
+  let body;
+  try {
+    body = await readJsonBody(req);
+  } catch (error) {
+    return json(res, 400, { ok: false, error: error.message });
+  }
+  const taskId = String(body.taskId || "").trim();
+  const status = String(body.status || "").trim();
+  if (!taskId) return json(res, 400, { ok: false, error: "taskId 不能为空" });
+  if (!["todo", "doing", "done"].includes(status)) return json(res, 400, { ok: false, error: "status 不合法" });
+
+  try {
+    const result = await updateCozeTodoRecord(taskId, { status: cozeStatusFromLocal(status) });
+    return json(res, 200, {
+      ok: true,
+      source: "coze-database",
+      receipt: {
+        taskId,
+        previousStatus: cozeStatusToLocal(result.before.status),
+        status,
+        databaseStatus: result.after.status,
+        updatedRows: 1,
+        verified: true
+      },
+      task: normalizeCozeTodoRow(result.after)
+    });
+  } catch (error) {
+    return json(res, error.statusCode || 502, {
+      ok: false,
+      error: "更新 Coze todo 扣子数据库状态失败",
+      detail: error.message
+    });
+  }
+}
+
+async function updateCozeTodoTask(req, res) {
+  let body;
+  try {
+    body = await readJsonBody(req);
+  } catch (error) {
+    return json(res, 400, { ok: false, error: error.message });
+  }
+  const taskId = String(body.taskId || "").trim();
+  const fields = body.fields && typeof body.fields === "object" ? body.fields : {};
+  if (!taskId) return json(res, 400, { ok: false, error: "taskId 不能为空" });
+
+  const dbFields = {};
+  if (Object.hasOwn(fields, "title")) dbFields.task = String(fields.title || "").trim().slice(0, 240);
+  if (Object.hasOwn(fields, "owner")) dbFields.owner = String(fields.owner || "待定").trim().slice(0, 60) || "待定";
+  if (Object.hasOwn(fields, "due")) dbFields.due = /^\d{4}-\d{2}-\d{2}$/.test(String(fields.due || "")) ? String(fields.due) : "";
+  if (Object.hasOwn(fields, "priority")) dbFields.priority = ["high", "medium", "low"].includes(fields.priority) ? fields.priority : "medium";
+  if (Object.hasOwn(fields, "meeting")) dbFields.meeting = String(fields.meeting || "").trim().slice(0, 200);
+  if (Object.hasOwn(fields, "status")) {
+    if (!["todo", "doing", "done"].includes(fields.status)) return json(res, 400, { ok: false, error: "status 不合法" });
+    dbFields.status = cozeStatusFromLocal(fields.status);
+  }
+  if (!Object.keys(dbFields).length) return json(res, 400, { ok: false, error: "没有可更新的字段" });
+  if (dbFields.task === "") return json(res, 400, { ok: false, error: "任务名不能为空" });
+
+  try {
+    const result = await updateCozeTodoRecord(taskId, dbFields);
+    return json(res, 200, {
+      ok: true,
+      source: "coze-database",
+      receipt: {
+        taskId,
+        updatedFields: Object.keys(dbFields),
+        updatedRows: 1,
+        verified: true
+      },
+      before: normalizeCozeTodoRow(result.before),
+      task: normalizeCozeTodoRow(result.after)
+    });
+  } catch (error) {
+    return json(res, error.statusCode || 502, {
+      ok: false,
+      error: "更新 Coze todo 扣子数据库字段失败",
+      detail: error.message
+    });
+  }
+}
+
+async function queryCozeTodoRows() {
+  if (!TODO_DB_READY) throw new Error("todo 扣子数据库未配置");
+  const rows = [];
+  for (let page = 1; page <= 50; page += 1) {
+    const response = await fetchJson(`${COZE_API_BASE}/v1/databases/${COZE_TODO_DATABASE_ID}/records/query`, {
+      method: "POST",
+      headers: cozeJsonHeaders(),
+      body: JSON.stringify({ page_num: page, page_size: 100 })
+    });
+    if (response.code && response.code !== 0) throw new Error(response.msg || `查询失败：${response.code}`);
+    const items = Array.isArray(response.data?.items) ? response.data.items : [];
+    rows.push(...items);
+    if (!response.data?.has_more || !items.length) break;
+  }
+  return rows;
+}
+
+async function updateCozeTodoRecord(taskId, dbFields) {
+  const beforeRows = await queryCozeTodoRows();
+  const before = beforeRows.find((row) => String(row.id) === String(taskId));
+  if (!before) {
+    const error = new Error("Coze todo 扣子数据库中不存在该记录，未写入任何状态。请刷新台账后重试。");
+    error.statusCode = 404;
+    throw error;
+  }
+
+  const updateFields = Object.entries(dbFields).map(([fieldName, value]) => ({
+    field_name: fieldName,
+    value: String(value ?? "")
+  }));
+  const payload = {
+    update_fields: updateFields,
+    filter: {
+      logic: "and",
+      conditions: [{ left: "id", operation: "equal", right: String(taskId) }]
+    },
+    is_async: false
+  };
+  const updated = await fetchJson(`${COZE_API_BASE}/v1/databases/${COZE_TODO_DATABASE_ID}/records`, {
+    method: "PUT",
+    headers: cozeJsonHeaders(),
+    body: JSON.stringify(payload)
+  });
+  if (updated.code && updated.code !== 0) throw new Error(updated.msg || `更新失败：${updated.code}`);
+  if (Number(updated.data?.affected_rows || 0) !== 1) {
+    throw new Error(`预期更新 1 行，实际 ${updated.data?.affected_rows ?? 0} 行`);
+  }
+
+  const afterRows = await queryCozeTodoRows();
+  const after = afterRows.find((row) => String(row.id) === String(taskId));
+  if (!after) throw new Error("更新后回查不到该记录");
+  for (const [fieldName, value] of Object.entries(dbFields)) {
+    if (String(after[fieldName] ?? "") !== String(value ?? "")) {
+      throw new Error(`更新后回查字段 ${fieldName} 不一致`);
+    }
+  }
+  return { before, after };
+}
+
+function normalizeCozeTodoRow(row) {
+  const id = String(row?.id || "").trim();
+  const title = String(row?.task || "").trim();
+  if (!id || !title) return null;
+  const meetingDate = /^\d{4}-\d{2}-\d{2}$/.test(String(row.created_at || "")) ? String(row.created_at) : "";
+  return {
+    id,
+    title,
+    owner: String(row.owner || "待定").trim() || "待定",
+    due: /^\d{4}-\d{2}-\d{2}$/.test(String(row.due || "")) ? String(row.due) : "",
+    status: cozeStatusToLocal(row.status),
+    priority: ["high", "medium", "low"].includes(row.priority) ? row.priority : "medium",
+    meetingTitle: String(row.meeting || "未命名会议").trim() || "未命名会议",
+    meetingDate,
+    createdAt: meetingDate,
+    docUrl: String(row.doc_url || ""),
+    source: "coze-database"
+  };
+}
+
+function cozeTodoKey(task) {
+  const parts = [
+    task.meetingTitle ?? task.meeting,
+    task.meetingDate ?? task.createdAt,
+    task.title ?? task.task,
+    task.owner,
+    task.due
+  ];
+  return parts.map((part) => String(part ?? "").trim().replace(/\s+/g, " ")).join("\u001f");
+}
+
+function cozeStatusToLocal(value) {
+  const status = String(value || "").trim();
+  if (["已完成", "完成", "done"].includes(status)) return "done";
+  if (["进行中", "处理中", "doing"].includes(status)) return "doing";
+  return "todo";
+}
+
+function cozeStatusFromLocal(value) {
+  if (value === "done") return "已完成";
+  if (value === "doing") return "进行中";
+  return "未完成";
+}
+
+function cozeConnectorFields() {
+  const fields = {};
+  if (COZE_TODO_CONNECTOR_ID) fields.connector_id = COZE_TODO_CONNECTOR_ID;
+  if (COZE_TODO_CONNECTOR_UID) fields.connector_uid = COZE_TODO_CONNECTOR_UID;
+  return fields;
+}
+
+function cozeJsonHeaders() {
+  return {
+    Authorization: `Bearer ${COZE_API_TOKEN}`,
+    "Content-Type": "application/json"
+  };
+}
+
+function todayInShanghai() {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Shanghai",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).format(new Date());
+}
+
+function normalizeStoredMeeting(meeting) {
+  const id = String(meeting?.id || "").trim();
+  if (!id) return null;
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(String(meeting?.date || "")) ? String(meeting.date) : "";
+  const tasks = (Array.isArray(meeting?.tasks) ? meeting.tasks : []).slice(0, 1000).map((task) => {
+    const taskId = String(task?.id || "").trim();
+    const title = String(task?.title || "").trim();
+    if (!taskId || !title) return null;
+    return {
+      id: taskId,
+      meetingId: id,
+      title: title.slice(0, 240),
+      owner: String(task?.owner || "待定").trim().slice(0, 60) || "待定",
+      due: /^\d{4}-\d{2}-\d{2}$/.test(String(task?.due || "")) ? String(task.due) : "",
+      status: ["todo", "doing", "done"].includes(task?.status) ? task.status : "todo",
+      confidence: ["clear", "inferred", "needs", "edited"].includes(task?.confidence) ? task.confidence : "clear",
+      priority: ["high", "medium", "low"].includes(task?.priority) ? task.priority : "medium",
+      sourceQuote: String(task?.sourceQuote || "").slice(0, 1000),
+      sourceSpeaker: String(task?.sourceSpeaker || "").slice(0, 80),
+      sourceTime: String(task?.sourceTime || "").slice(0, 40),
+      edited: Boolean(task?.edited),
+      updatedAt: String(task?.updatedAt || "")
+    };
+  }).filter(Boolean);
+  return {
+    id,
+    title: String(meeting?.title || "未命名会议").trim().slice(0, 200),
+    date,
+    participants: toStringArray(meeting?.participants).slice(0, 50),
+    transcript: String(meeting?.transcript || "").slice(0, 100000),
+    minutes: meeting?.minutes && typeof meeting.minutes === "object" ? meeting.minutes : {},
+    engine: String(meeting?.engine || "local").slice(0, 20),
+    durationSec: Number(meeting?.durationSec || 0),
+    processedAt: String(meeting?.processedAt || ""),
+    updatedAt: String(meeting?.updatedAt || ""),
+    confirmed: Boolean(meeting?.confirmed),
+    tasks
+  };
 }
 
 async function fetchJson(url, options = {}, timeoutMs = 30000) {
@@ -644,10 +1407,5 @@ function sleep(ms) {
 
 server.listen(PORT, () => {
   console.log(`Meeting Action Agent web: http://localhost:${PORT}`);
-  const mode = PUBLIC_AGENT_ENABLED
-    ? `scheduled public${AGENT_OPEN_WINDOWS.length ? ` (${AGENT_OPEN_WINDOWS.length} windows)` : " (no windows, closed)"}`
-    : ADMIN_KEY_CONFIGURED
-      ? "admin unlock"
-      : "local demo";
-  console.log(`Agent mode: ${mode}`);
+  console.log(`Agent mode: ${AGENT_READY ? "Coze API" : "local demo"}`);
 });

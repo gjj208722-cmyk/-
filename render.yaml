@@ -8,5 +8,15 @@ services:
     envVars:
       - key: COZE_BOT_ID
         value: 7695371178416160822
+      - key: COZE_TODO_DATABASE_ID
+        value: 7696819983195865126
+      - key: COZE_TODO_CONNECTOR_ID
+        value: "0"
+      - key: COZE_TODO_CONNECTOR_UID
+        value: 3453988721667920
+      - key: PUBLIC_AGENT_ENABLED
+        value: "false"
+      - key: AGENT_TIMEZONE
+        value: Asia/Shanghai
       - key: COZE_API_TOKEN
         sync: false

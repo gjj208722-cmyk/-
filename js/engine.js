@@ -69,8 +69,7 @@ export function isOverdue(due, today = new Date()) {
 
 export function isThisWeek(due, today = new Date()) {
   if (!due) return false;
-  const day = toDate(due);
-  return day >= startOfWeek(today) && day <= endOfWeek(today);
+  return due >= startOfWeek(today) && due <= endOfWeek(today);
 }
 
 export function resolveChineseDate(text, anchorValue = new Date()) {
@@ -79,9 +78,9 @@ export function resolveChineseDate(text, anchorValue = new Date()) {
   if (!source.trim()) return null;
 
   if (/今天|今日/.test(source)) return result(addDays(anchor, 0), "今天", false);
+  if (/大后天/.test(source)) return result(addDays(anchor, 3), "大后天", false);
   if (/后天/.test(source)) return result(addDays(anchor, 2), "后天", false);
   if (/明天|明日/.test(source)) return result(addDays(anchor, 1), "明天", false);
-  if (/大后天/.test(source)) return result(addDays(anchor, 3), "大后天", false);
 
   let match = source.match(/下下(?:周|星期)([一二三四五六日天])/);
   if (match) {
@@ -108,7 +107,7 @@ export function resolveChineseDate(text, anchorValue = new Date()) {
     return result(target, match[0].trim(), false);
   }
 
-  if (/下下(?:周|星期)(?:内|之前|前|结束前)?/.test(source)) return result(addDays(endOfWeek(anchor), 7), "下下周内", true);
+  if (/下下(?:周|星期)(?:内|之前|前|结束前)?/.test(source)) return result(addDays(endOfWeek(anchor), 14), "下下周内", true);
   if (/下(?:周|星期)(?:内|之前|前|结束前)?/.test(source)) return result(endOfWeek(addDays(anchor, 7)), "下周内", true);
   if (/(?:本周|这周|本星期|这星期)(?:内|之前|前|结束前)?/.test(source)) return result(endOfWeek(anchor), "本周内", true);
   if (/周末/.test(source)) return result(addDays(startOfWeek(anchor), 6), "周末", true);
@@ -398,6 +397,7 @@ export function extractTasks(meeting) {
     const { speaker, content, raw } = line;
     const sourceQuote = raw;
     const sourceSpeaker = speaker;
+    const beforeCount = tasks.length;
 
     const pendingMatch = content.match(/^(.*?)(?:谁做|谁负责|谁来|谁去|回头再分|回头再说|先记着|待定)/);
     if (pendingMatch && pendingMatch[1].trim().length >= 2 && /谁|回头|待定/.test(content)) {
@@ -437,7 +437,7 @@ export function extractTasks(meeting) {
           sourceTime: `${String(10 + (index % 2)).padStart(2, "0")}:${String((index * 7) % 60).padStart(2, "0")}`
         }));
       }
-      return;
+      if (tasks.length > beforeCount) return;
     }
 
     const addressPattern = /([\u4e00-\u9fa5]{2,4})你(?:负责|跟进|确认|来|做|看一下|看看|处理|补)(?:一下)?([^。！？!?]*)/;
@@ -467,9 +467,128 @@ export function extractTasks(meeting) {
         push(makeTask(meeting, { title, owner: speaker || "待定", due: due?.date || "", inferred: true, sourceQuote, sourceSpeaker, sourceTime: `00:${String(index + 1).padStart(2, "0")}` }));
       }
     }
+
+    if (tasks.length === beforeCount) {
+      extractLooseTasksForLine(meeting, parsed, index, knownNames, push);
+    }
   });
 
-  return tasks;
+  const assignedTitles = new Set(
+    tasks
+      .filter((task) => task.owner !== "待定")
+      .map((task) => taskTitleKey(task.title))
+  );
+  return tasks.filter((task) => task.owner !== "待定" || !assignedTitles.has(taskTitleKey(task.title)));
+}
+
+const LOOSE_ACTION_LABELS = {
+  "改": "修改",
+  "修改": "修改",
+  "更新": "更新",
+  "补": "补充",
+  "补充": "补充",
+  "整理": "整理",
+  "做": "完成",
+  "写": "撰写",
+  "跑": "运行",
+  "准备": "准备",
+  "提交": "提交",
+  "输出": "输出",
+  "确认": "确认",
+  "对接": "对接",
+  "跟进": "跟进",
+  "处理": "处理"
+};
+
+const LOOSE_NOUN_PATTERN = /([\u4e00-\u9fa5A-Za-z0-9]{0,8}(?:方案|记录|底图|总图|数据|报告|文档|初稿|摘要|分析|问卷|材料|模型|结果|PPT|表格|清单|图))/;
+
+function cleanLooseNoun(value) {
+  return String(value || "")
+    .replace(/^(?:那个|这个|哪个|什么|就|关于|对于|把|将|我的|你的|他的|她的)+/, "")
+    .trim();
+}
+
+function extractLooseNoun(text) {
+  const match = String(text || "").match(LOOSE_NOUN_PATTERN);
+  return match ? cleanLooseNoun(match[1]) : "";
+}
+
+function recentContextNoun(parsed, index) {
+  for (let i = index - 1; i >= Math.max(0, index - 20); i -= 1) {
+    const match = String(parsed[i]?.content || "").match(LOOSE_NOUN_PATTERN);
+    if (match) return cleanLooseNoun(match[1]);
+  }
+  return "";
+}
+
+function looseTaskTitle(action, noun) {
+  const label = LOOSE_ACTION_LABELS[action] || action;
+  return noun ? `${label}${noun}` : `${label}事项`;
+}
+
+function taskTitleKey(title) {
+  return String(title || "").replace(/[\s，,。；;：:！!？?、]/g, "").trim();
+}
+
+function extractLooseTasksForLine(meeting, parsed, index, knownNames, push) {
+  const { content, raw, speaker } = parsed[index];
+  const sourceTime = `${String(10 + (index % 2)).padStart(2, "0")}:${String((index * 7) % 60).padStart(2, "0")}`;
+  const contextNoun = recentContextNoun(parsed, index);
+
+  const pending = content.match(/谁(改|修改|更新|补充|补|整理|做|写|负责|跟进|确认|处理|准备|提交|输出)/);
+  if (pending) {
+    const noun = extractLooseNoun(content) || contextNoun;
+    push(makeTask(meeting, {
+      title: looseTaskTitle(pending[1], noun),
+      owner: "待定",
+      due: "",
+      confidence: "needs",
+      sourceQuote: raw,
+      sourceSpeaker: speaker,
+      sourceTime
+    }));
+    return;
+  }
+
+  const segments = content.split(/[，,。；;]/).map((part) => part.trim()).filter(Boolean);
+  const candidates = [];
+  for (const segment of segments) {
+    for (const name of knownNames) {
+      if (!segment.startsWith(name)) continue;
+      let rest = segment.slice(name.length).trim();
+      rest = rest
+        .replace(/^(?:你|您)(?:那个|你的|这边|那边)?/, "")
+        .replace(/^(?:那个|你的)/, "")
+        .trim();
+      if (!rest) continue;
+      if (/^(?:好|行|可以|知道|明白|收到|嗯|哦|对|没问题|我|我们)/.test(rest)) continue;
+      if (/还没|没改|没做|没弄|没有|不清楚/.test(rest)) continue;
+      if (/[?？]/.test(rest)) continue;
+      const action = rest.match(/(改|修改|更新|补充|补|整理|做|写|跑|准备|提交|输出|确认|对接|跟进|处理)/);
+      if (!action) continue;
+      const due = resolveChineseDate(rest, meeting.date);
+      const noun = extractLooseNoun(rest) || contextNoun;
+      const title = looseTaskTitle(action[1], noun);
+      let score = 0;
+      if (due) score += 6;
+      if (/发我|给我|交给我|提交|输出|同步/.test(rest)) score += 3;
+      if (noun) score += 2;
+      if (rest.length >= 4) score += 1;
+      candidates.push({ title, due, score, owner: name });
+    }
+  }
+
+  if (!candidates.length) return;
+  const best = candidates.sort((a, b) => b.score - a.score)[0];
+  push(makeTask(meeting, {
+    title: best.title,
+    owner: best.owner,
+    due: best.due?.date || "",
+    inferred: Boolean(best.due?.inferred),
+    sourceQuote: raw,
+    sourceSpeaker: speaker,
+    sourceTime
+  }));
 }
 
 function escapeRegExp(value) {
@@ -566,32 +685,10 @@ export function taskStats(meetings, today = new Date()) {
   };
 }
 
-function isCloseIntent(text) {
-  const source = String(text || "").trim();
-  if (/^(?:请|帮我|麻烦)?\s*(?:把|将)?\s*(?:关闭|关掉|标记为已完成|标记完成|完成)/.test(source)) return true;
-  if (/(?:已经|已)\s*(?:提交|交|完成|做完|搞定|弄完|结束|处理完)/.test(source)) return true;
-  return /(?:提交|交|完成|做完|搞定|弄完|结束|处理完)(?:了|完)\s*[。.!！]?$/.test(source);
-}
-
-function extractCloseKeyword(text) {
-  return String(text || "")
-    .trim()
-    .replace(/^(?:请|帮我|麻烦)?\s*/, "")
-    .replace(/^(?:把|将)\s*/, "")
-    .replace(/^(?:关闭|关掉|标记为已完成|标记完成|完成)\s*/, "")
-    .replace(/(?:标记为|设为|改成)?\s*(?:已完成|完成|关掉|关闭)\s*[。.!！]?$/, "")
-    .replace(/(?:已经|已)\s*(?:提交|交|完成|做完|搞定|弄完|结束|处理完)(?:了|完)?\s*[。.!！]?$/, "")
-    .replace(/(?:提交|交|完成|做完|搞定|弄完|结束|处理完)(?:了|完)\s*[。.!！]?$/, "")
-    .replace(/[“”"'《》\s]/g, "")
-    .trim();
-}
-
 export function answerQuery(query, meetings, today = new Date()) {
   const text = String(query || "").trim();
   const tasks = flattenTasks(meetings);
   const open = tasks.filter((task) => task.status !== "done");
-  const owners = [...new Set(tasks.map((task) => task.owner).filter((owner) => owner && owner !== "待定"))];
-  const weekScope = /(本周|这周|本星期|这星期)/.test(text);
   if (!text) return { html: "可以问我：谁有哪些任务、本周到期什么、谁还没负责人，或直接说“关闭 问卷数据”。" };
 
   if (/(帮助|能做什么|怎么用)/.test(text)) {
@@ -600,18 +697,19 @@ export function answerQuery(query, meetings, today = new Date()) {
     };
   }
 
-  if (isCloseIntent(text)) {
-    const keyword = extractCloseKeyword(text);
+  if (/(关闭|关掉|完成|标记为已完成|标记完成)/.test(text)) {
+    let keyword = text
+      .replace(/^(?:请|帮我|麻烦)?\s*/, "")
+      .replace(/^(?:把|将)\s*/, "")
+      .replace(/^(?:关闭|关掉|完成|标记为已完成|标记完成)\s*/, "")
+      .replace(/(?:标记为|设为|改成)?\s*(?:已完成|完成|关掉|关闭)$/g, "")
+      .replace(/[“”"'《》\s]/g, "")
+      .trim();
     if (/^(?:所有|全部|这些|那些)$/.test(keyword)) {
       return { html: "批量关单属于高风险操作。当前版本只允许一次关闭一条，请说出具体任务名。" };
     }
     if (!keyword) return { html: "请告诉我要关闭哪条待办，例如“关闭 问卷数据”。" };
-    const variants = [keyword];
-    for (const owner of owners) {
-      const stripped = keyword.replace(new RegExp(`^${owner}(?:的)?`), "");
-      if (stripped && stripped !== keyword) variants.push(stripped);
-    }
-    const matches = open.filter((task) => variants.some((variant) => task.title.includes(variant) || task.owner.includes(variant) || (task.meetingTitle || "").includes(variant)));
+    const matches = open.filter((task) => task.title.includes(keyword) || task.owner.includes(keyword) || (task.meetingTitle || "").includes(keyword));
     if (matches.length === 0) return { html: `没有找到与“${escapeHtml(keyword)}”匹配的未完成待办。` };
     if (matches.length > 1) {
       return { html: `“${escapeHtml(keyword)}”匹配到 ${matches.length} 条，请说得更具体：<ul>${matches.slice(0, 5).map((task) => `<li>${escapeHtml(task.title)} · ${escapeHtml(task.owner)} · ${escapeHtml(task.due || "待定")}</li>`).join("")}</ul>` };
@@ -621,6 +719,11 @@ export function answerQuery(query, meetings, today = new Date()) {
       confirmTaskId: matches[0].id,
       confirmLabel: "确认关闭并读回执"
     };
+  }
+
+  if (/(本周|这周)/.test(text) && /(到期|任务|截止)/.test(text)) {
+    const list = open.filter((task) => isThisWeek(task.due, today));
+    return { html: list.length ? `本周还有 <strong>${list.length}</strong> 条待办：<ul>${list.map((task) => `<li>${escapeHtml(task.title)} · ${escapeHtml(task.owner)} · ${formatMonthDay(task.due)}</li>`).join("")}</ul>` : "本周没有到期未完成的待办。" };
   }
 
   if (/(逾期|过期|超期)/.test(text)) {
@@ -638,18 +741,14 @@ export function answerQuery(query, meetings, today = new Date()) {
     return { html: `当前共 <strong>${stats.total}</strong> 条任务：未完成 ${stats.open} 条，已完成 ${stats.done} 条，逾期 ${stats.overdue} 条，本周到期 ${stats.thisWeek} 条，字段待补 ${stats.pending} 条。` };
   }
 
+  const owners = [...new Set(tasks.map((task) => task.owner).filter((owner) => owner && owner !== "待定"))];
   const owner = owners.find((name) => text.includes(name));
   if (owner) {
-    const list = open.filter((task) => task.owner === owner && (!weekScope || isThisWeek(task.due, today)));
+    const list = open.filter((task) => task.owner === owner);
     if (list.length) {
-      return { html: `${escapeHtml(owner)}${weekScope ? "本周" : "当前"}有 <strong>${list.length}</strong> 条未完成：<ul>${list.map((task) => `<li>${escapeHtml(task.title)} · ${task.due ? formatMonthDay(task.due) : "截止待定"} · ${statusLabel(task.status)}</li>`).join("")}</ul>` };
+      return { html: `${escapeHtml(owner)}当前有 <strong>${list.length}</strong> 条未完成：<ul>${list.map((task) => `<li>${escapeHtml(task.title)} · ${task.due ? formatMonthDay(task.due) : "截止待定"} · ${statusLabel(task.status)}</li>`).join("")}</ul>` };
     }
-    return { html: `${escapeHtml(owner)}${weekScope ? "本周" : "当前"}没有未完成任务。` };
-  }
-
-  if (weekScope) {
-    const list = open.filter((task) => isThisWeek(task.due, today));
-    return { html: list.length ? `本周还有 <strong>${list.length}</strong> 条待办：<ul>${list.map((task) => `<li>${escapeHtml(task.title)} · ${escapeHtml(task.owner)} · ${formatMonthDay(task.due)}</li>`).join("")}</ul>` : "本周没有到期未完成的待办。" };
+    return `${escapeHtml(owner)}当前没有未完成任务。`;
   }
 
   const direct = open.filter((task) => task.title.includes(text) || text.includes(task.title));

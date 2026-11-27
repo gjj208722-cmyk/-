@@ -26,14 +26,6 @@ export async function checkAgentHealth() {
   }
 }
 
-export async function runRemoteAgent(payload) {
-  return request("/api/agent", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(payload)
-  }, 180000);
-}
-
 export async function loginAdminAgent(key) {
   return request("/api/admin/login", {
     method: "POST",
@@ -52,4 +44,48 @@ export async function setAdminPublicAgent(open, minutes = 30) {
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ open, minutes })
   }, 15000);
+}
+
+export async function runRemoteAgent(payload) {
+  return request("/api/agent", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload)
+  }, 180000);
+}
+
+export async function runRemoteChat(payload) {
+  return request("/api/chat", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload)
+  }, 120000);
+}
+
+export async function syncTodoStore(meetings) {
+  return request("/api/todos/sync", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(Array.isArray(meetings) ? { meetings } : { meeting: meetings })
+  }, 20000);
+}
+
+export async function loadTodos() {
+  return request("/api/todos", { method: "GET" }, 20000);
+}
+
+export async function persistTaskStatus(taskId, status) {
+  return request("/api/todos/task-status", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ taskId, status })
+  }, 20000);
+}
+
+export async function persistTaskFields(taskId, fields) {
+  return request("/api/todos/task", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ taskId, fields })
+  }, 20000);
 }

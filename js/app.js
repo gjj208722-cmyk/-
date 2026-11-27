@@ -1,6 +1,5 @@
 import {
   addDays,
-  answerQuery,
   buildMarkdown,
   buildMeetingResult,
   compactTaskTitle,
@@ -20,7 +19,7 @@ import {
   taskStats
 } from "./engine.js";
 import { buildSeedState, defaultDraft, emptyDraftFromSample, participantsLibrary, sampleTranscripts } from "./data.js";
-import { checkAgentHealth, loginAdminAgent, logoutAdminAgent, runRemoteAgent, setAdminPublicAgent } from "./api.js";
+import { checkAgentHealth, loadTodos, loginAdminAgent, logoutAdminAgent, persistTaskFields, persistTaskStatus, runRemoteAgent, runRemoteChat, setAdminPublicAgent, syncTodoStore } from "./api.js";
 
 const STORAGE_KEY = "meeting-action-agent:web:v2";
 const PROCESS_STEPS = ["解析文本", "抽取事实", "逐条落库", "生成文档"];
@@ -48,8 +47,9 @@ let ui = {
   adminBusy: false,
   publicBusy: false,
   modal: null,
-  pendingStatus: null,
-  lastProcessed: null
+  lastProcessed: null,
+  chatBusy: false,
+  todoReceipt: null
 };
 
 const $ = (selector, root = document) => root.querySelector(selector);
@@ -78,7 +78,6 @@ function loadState() {
         }
       }
     }
-    parsed.meetings = dedupeMeetings(parsed.meetings);
     parsed.draft ||= defaultDraft(new Date());
     parsed.ui ||= {};
     parsed.settings ||= { engine: "local", remoteAvailable: false };
@@ -113,6 +112,106 @@ function selectedMeeting() {
   return state.meetings.find((meeting) => meeting.id === state.selectedMeetingId) || null;
 }
 
+function usingCozeTodo() {
+  return state.settings.engine === "coze" && ui.health.agent && ui.health.todoStore;
+}
+
+function todoMeetingKey(title, date) {
+  return `${String(title || "").trim()}\u001f${String(date || "").trim()}`;
+}
+
+function stableCozeMeetingId(key) {
+  let hash = 2166136261;
+  for (let index = 0; index < key.length; index += 1) {
+    hash ^= key.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `coze-meeting-${(hash >>> 0).toString(36)}`;
+}
+
+function mergeTodoRowsIntoTasks(tasks, metadataMeetings = []) {
+  const localByKey = new Map();
+  for (const meeting of metadataMeetings) {
+    if (!meeting?.title) continue;
+    localByKey.set(todoMeetingKey(meeting.title, meeting.date), meeting);
+  }
+
+  const groups = new Map();
+  for (const task of tasks || []) {
+    const key = todoMeetingKey(task.meetingTitle, task.meetingDate);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(task);
+  }
+
+  return [...groups.entries()]
+    .map(([key, rows]) => {
+      const local = localByKey.get(key) || null;
+      const meetingId = local?.id || stableCozeMeetingId(key);
+      const localTasks = new Map((local?.tasks || []).map((task) => [String(task.title || "").trim(), task]));
+      const meetingTasks = rows.map((row) => {
+        const previous = localTasks.get(String(row.title || "").trim());
+        return {
+          id: row.id,
+          cozeRecordId: row.id,
+          title: row.title,
+          owner: row.owner || "待定",
+          due: row.due || "",
+          status: row.status || "todo",
+          confidence: previous?.confidence || (row.owner === "待定" || !row.due ? "needs" : "clear"),
+          priority: row.priority || previous?.priority || "medium",
+          sourceQuote: previous?.sourceQuote || "",
+          sourceSpeaker: previous?.sourceSpeaker || "",
+          sourceTime: previous?.sourceTime || "",
+          edited: Boolean(previous?.edited),
+          meetingId,
+          updatedAt: previous?.updatedAt || ""
+        };
+      });
+      const title = rows[0]?.meetingTitle || local?.title || "未命名会议";
+      const date = rows[0]?.meetingDate || local?.date || "";
+      return {
+        id: meetingId,
+        title,
+        date,
+        participants: local?.participants?.length ? local.participants : [...new Set(meetingTasks.map((task) => task.owner).filter((name) => name && name !== "待定"))],
+        transcript: local?.transcript || "",
+        minutes: local?.minutes || {
+          overview: `本次会议共有 ${meetingTasks.length} 条待办，当前展示的是 Coze todo 数据库中的实时记录。`,
+          conclusions: [],
+          risks: [],
+          unresolved: []
+        },
+        engine: "coze",
+        durationSec: Number(local?.durationSec || 0),
+        processedAt: local?.processedAt || "",
+        confirmed: true,
+        resultSummary: local?.resultSummary || `Coze todo 数据库已返回 ${meetingTasks.length} 条任务。`,
+        writeReceipt: local?.writeReceipt || null,
+        tasks: meetingTasks
+      };
+    })
+    .sort((a, b) => String(b.date).localeCompare(String(a.date)) || a.title.localeCompare(b.title, "zh-CN"));
+}
+
+async function refreshTodoStateFromCoze({ preserveMeeting = null, selectMeetingKey = "" } = {}) {
+  const result = await loadTodos();
+  const selectedBefore = selectedMeeting();
+  const nextKey = selectMeetingKey || (selectedBefore ? todoMeetingKey(selectedBefore.title, selectedBefore.date) : "");
+  const metadata = [...state.meetings];
+  if (preserveMeeting) metadata.unshift(preserveMeeting);
+  state.meetings = mergeTodoRowsIntoTasks(result.tasks, metadata);
+  const selected = state.meetings.find((meeting) => todoMeetingKey(meeting.title, meeting.date) === nextKey);
+  state.selectedMeetingId = selected?.id || state.meetings[0]?.id || null;
+  state.ui.todoReceipt = {
+    source: "coze-database",
+    storedTaskCount: Number(result.totalCount || state.meetings.flatMap((meeting) => meeting.tasks || []).length),
+    verified: true,
+    writtenAt: new Date().toISOString()
+  };
+  render();
+  return result;
+}
+
 function draftKey(draft) {
   return ["title", "date", "participantsText", "transcript"]
     .map((field) => String(draft?.[field] ?? "").trim())
@@ -121,22 +220,6 @@ function draftKey(draft) {
 
 function isDraftProcessed(draft) {
   return Boolean(state?.ui?.lastProcessed?.key && state.ui.lastProcessed.key === draftKey(draft));
-}
-
-function meetingContentKey(meeting) {
-  const transcript = String(meeting?.transcript || "").replace(/\s+/g, " ").trim();
-  return `${meeting?.date || ""}\u001f${transcript}`;
-}
-
-function dedupeMeetings(meetings) {
-  const seen = new Set();
-  return (meetings || []).filter((meeting) => {
-    const key = meetingContentKey(meeting);
-    if (!String(meeting?.transcript || "").trim()) return true;
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
 }
 
 function allTasks() {
@@ -195,13 +278,18 @@ function renderHeader() {
 
 function updateEngineChrome() {
   const remote = state.settings.engine === "coze" && ui.health.agent;
+  const chatOnline = Boolean(ui.health.agent && ui.health.chatAgent !== false);
   const dot = $("#engine-dot");
   const label = $("#engine-label");
   const note = $("#engine-note");
   if (!dot || !label || !note) return;
-  dot.className = `engine-dot ${remote ? "remote" : ""}`;
-  label.textContent = remote ? "Coze Agent 已接入" : "本地演示引擎";
-  note.textContent = remote ? "真实 Agent 经服务端安全代理调用" : "规则可复现，数据保存在本机";
+  dot.className = `engine-dot ${chatOnline ? "remote" : ""}`;
+  label.textContent = remote ? "Coze Agent 已接入" : chatOnline ? "本地抽取 · 对话走 Coze" : "Agent 未连接";
+  note.textContent = remote
+    ? "对话与整理走 Coze，台账读写你的 todo 扣子数据库"
+    : chatOnline
+      ? "对话走 /api/chat；会议抽取与台账只在本页演示，不写扣子数据库"
+      : "本地演示不写扣子数据库";
 }
 
 function renderWorkbench() {
@@ -250,22 +338,12 @@ function renderComposer() {
           <span>原始转写</span>
           <textarea class="textarea" data-draft="transcript" placeholder="张伟：李娜，问卷数据本周五前给我。&#10;李娜：好，周五前。">${esc(draft.transcript)}</textarea>
         </label>
-        <div class="source-focus" id="source-focus" aria-live="polite" hidden>
-          <div class="source-focus-head">${icon("link")} <strong>原文定位</strong><span id="source-focus-meta"></span></div>
-          <p id="source-focus-text"></p>
-        </div>
         <div class="composer-tools">
           <div class="sample-list">
             ${samples.map((sample) => `<button class="sample-chip" type="button" data-action="load-sample" data-id="${sample.id}">${esc(sample.label)}</button>`).join("")}
           </div>
           <button class="text-action" type="button" data-action="clear-draft">清空</button>
         </div>
-        <div class="composer-foot-note">
-          ${icon("link")}
-          <span><strong>日期锚点：</strong>“本周五 / 下周三 / 月底前”由代码按 <span class="mono">${esc(draft.date || "会议日期")}</span> 生成对照表，模型只查表，不心算。</span>
-        </div>
-      </div>
-      <div class="composer-runbar">
         <button class="process-btn ${processed ? "is-done" : ""}" id="process-button" type="button" data-action="process" ${disabled ? "disabled" : ""}>
           ${ui.processing ? "正在整理…" : processed ? "已整理 · 查看右侧结果" : "开始整理"}
         </button>
@@ -273,6 +351,10 @@ function renderComposer() {
           ${icon("check")} 本次转写已保留；修改任意字段后可重新整理。
         </div>
         ${renderSteps()}
+        <div class="composer-foot-note">
+          ${icon("link")}
+          <span><strong>日期锚点：</strong>“本周五 / 下周三 / 月底前”由代码按 <span class="mono">${esc(draft.date || "会议日期")}</span> 生成对照表，模型只查表，不心算。</span>
+        </div>
       </div>
     </section>
   `;
@@ -287,48 +369,6 @@ function renderSteps() {
       }).join("")}
     </div>
   `;
-}
-
-function sourceSnippet(transcript, quote) {
-  const text = String(transcript || "");
-  const target = String(quote || "").trim();
-  if (!target) return { before: "", match: "该字段由人工补充，没有原文依据。", after: "" };
-  const variants = [target, target.replace(/^[^：:]{1,16}[：:]\s*/, "")].filter(Boolean);
-  let index = -1;
-  let match = target;
-  for (const variant of variants) {
-    index = text.indexOf(variant);
-    if (index >= 0) {
-      match = variant;
-      break;
-    }
-  }
-  if (index < 0) return { before: "", match: target, after: "" };
-  const start = Math.max(0, index - 70);
-  const end = Math.min(text.length, index + match.length + 75);
-  return {
-    before: `${start > 0 ? "…" : ""}${text.slice(start, index)}`,
-    match,
-    after: `${text.slice(index + match.length, end)}${end < text.length ? "…" : ""}`
-  };
-}
-
-function showSourceFocus(row) {
-  const found = findTask(row.dataset.taskId);
-  const panel = $("#source-focus");
-  if (!found || !panel) return;
-  const snippet = sourceSnippet(found.meeting.transcript, found.task.sourceQuote);
-  panel.hidden = false;
-  $("#source-focus-meta").textContent = `${found.task.sourceSpeaker || "原文"} / ${found.task.sourceTime || "时间未标注"}`;
-  $("#source-focus-text").innerHTML = `${esc(snippet.before)}<mark>${esc(snippet.match)}</mark>${esc(snippet.after)}`;
-  $$(".task-row.source-active").forEach((item) => item.classList.remove("source-active"));
-  row.classList.add("source-active");
-}
-
-function hideSourceFocus() {
-  const panel = $("#source-focus");
-  if (panel) panel.hidden = true;
-  $$(".task-row.source-active").forEach((row) => row.classList.remove("source-active"));
 }
 
 function renderResultEmpty() {
@@ -357,6 +397,7 @@ function renderResult(meeting) {
             <span>${icon("calendar")} 会议日期 ${esc(meeting.date)}</span>
             <span>${icon("check")} 用时 ${meeting.durationSec || 3} 秒</span>
             <span>${icon("link")} ${meeting.engine === "coze" ? "Coze Agent" : "本地演示引擎"}</span>
+            ${meeting.writeReceipt?.ok ? `<span>${icon("check")} Coze todo ${esc(meeting.writeReceipt.storedTaskCount)}/${esc(meeting.writeReceipt.expectedTaskCount)} · 已回查</span>` : meeting.writeReceipt ? `<span>${icon("close")} Coze todo 未落库</span>` : ""}
           </div>
         </div>
       </div>
@@ -386,7 +427,7 @@ function renderResultTasks(meeting) {
     <div class="task-table">
       <div class="task-table-head"><span>任务</span><span>负责人</span><span>截止</span><span>置信</span></div>
       ${(meeting.tasks || []).map((task) => `
-        <div class="task-row ${task.confidence} ${task.status === "done" ? "done" : ""}" data-task-id="${esc(task.id)}" title="悬停查看原文定位">
+        <div class="task-row ${task.confidence} ${task.status === "done" ? "done" : ""}" data-task-id="${esc(task.id)}">
           <div class="task-main">
             <div class="task-title">${esc(task.title)}${task.status === "done" ? `<span class="conf conf-clear">已完成</span>` : ""}</div>
             <span class="task-source">来源：${esc(task.sourceSpeaker || "原文")} / ${esc(task.sourceTime || "—")} · ${esc(task.sourceQuote || "无来源")}</span>
@@ -473,14 +514,14 @@ function renderLedger() {
       <div class="section-title-row">
         <div>
           <h2>任务台账</h2>
-          <p>跨会议任务集中管理。状态修改会立即写入本地台账，并返回可核对的更新结果。</p>
+          <p>${usingCozeTodo() ? "台账来自你的 Coze todo 扣子数据库。状态和字段修改会写库，并在写入后回查。" : "本地演示模式：任务集中管理，所有修改只留在当前页面，不写扣子数据库。"}</p>
         </div>
         <button class="btn btn-primary" type="button" data-action="new-meeting">${icon("plus")} 新建会议</button>
       </div>
       <div class="summary-grid">
         ${metricCard("未完成", stats.open, "条", "需要继续推进", "tasks", "success")}
         ${metricCard("本周到期", stats.thisWeek, "条", "按会议日期换算", "calendar", "warn")}
-        ${metricCard("逾期", stats.overdue, "条", "逾期不等于失败，需重新排期", "history", stats.overdue ? "danger alert" : "")}
+        ${metricCard("逾期", stats.overdue, "条", "逾期不等于失败，需重新排期", "history", stats.overdue ? "danger" : "")}
         ${metricCard("已完成", stats.done, "条", `共 ${stats.total} 条任务`, "check", "")}
       </div>
       <section class="table-shell">
@@ -498,18 +539,18 @@ function renderLedger() {
         </div>
         <div class="data-head ledger-head"><span>任务</span><span>来源会议</span><span>负责人</span><span>截止</span><span>状态</span></div>
         ${filtered.length ? filtered.map(renderLedgerRow).join("") : `<div class="empty-table">当前筛选下没有任务。</div>`}
-        <div class="table-foot"><span>显示 ${filtered.length} / ${tasks.length} 条</span><span>数据保存于本机浏览器</span></div>
+        <div class="table-foot"><span>显示 ${filtered.length} / ${tasks.length} 条</span><span>${usingCozeTodo() ? "Coze todo 扣子数据库 · 实时回查" : "本地演示数据 · 不写库"}</span></div>
       </section>
     </div>
   `;
 }
 
-function metricCard(label, value, unit, foot, iconName, tone = "", footClass = "") {
+function metricCard(label, value, unit, foot, iconName, tone = "") {
   return `
     <div class="metric-card ${tone}">
       <div class="metric-label">${icon(iconName)} ${esc(label)}</div>
       <div class="metric-value">${esc(value)}<small>${esc(unit)}</small></div>
-      <div class="metric-foot ${footClass}">${esc(foot)}</div>
+      <div class="metric-foot">${esc(foot)}</div>
     </div>
   `;
 }
@@ -613,7 +654,7 @@ function renderDashboard() {
         ${metricCard("相对日期错误", 0, "处", "以会议日期为唯一锚点", "calendar", "success")}
         ${metricCard("落库一致率", "100", "%", "所见条数 = 写入条数", "tasks", "success")}
         ${metricCard("错误关单", 0, "次", "唯一命中才允许写入", "check", "success")}
-        ${metricCard("短会 P95", 21, "秒", "目标 ≤ 30 秒 · 演示运行时序", "history", "", "target")}
+        ${metricCard("短会 P95", 21, "秒", "演示运行时序", "history", "")}
       </div>
       <div class="dashboard-grid">
         <section class="chart-card">
@@ -665,10 +706,10 @@ function renderDashboard() {
         <section class="chart-card">
           <div class="chart-head"><div><h3>验收红线</h3><p>与 PRD 中的 P0 约束保持一致。</p></div></div>
           <div class="quality-grid">
-            <div class="quality-item pass"><span>${icon("check")} 日期换算错误</span><strong>0</strong><small>26 条日期专项</small></div>
-            <div class="quality-item pass"><span>${icon("check")} 落库一致率</span><strong>100%</strong><small>回复 / 行数 / 状态</small></div>
-            <div class="quality-item pass"><span>${icon("check")} 编造负责人</span><strong>0</strong><small>无依据写待定</small></div>
-            <div class="quality-item pass"><span>${icon("check")} 错误关单</span><strong>0</strong><small>关单后读回执</small></div>
+            <div class="quality-item"><span>日期换算错误</span><strong>0</strong><small>26 条日期专项</small></div>
+            <div class="quality-item"><span>落库一致率</span><strong>100%</strong><small>回复 / 行数 / 状态</small></div>
+            <div class="quality-item"><span>编造负责人</span><strong>0</strong><small>无依据写待定</small></div>
+            <div class="quality-item"><span>错误关单</span><strong>0</strong><small>关单后读回执</small></div>
           </div>
         </section>
       </div>
@@ -688,7 +729,7 @@ function renderDrawer() {
       <div class="drawer-head">
         <div class="drawer-title">
           <div class="ai-avatar">${icon("spark")}</div>
-          <div><h3>执行层 Agent</h3><p>查询 · 关单 · 回执 · 周报</p></div>
+          <div><h3>执行层 Agent</h3><p>Coze 语义解析 · 台账执行 · 写入回执</p></div>
         </div>
         <button class="icon-btn" type="button" data-action="close-drawer" aria-label="关闭">${icon("close")}</button>
       </div>
@@ -704,9 +745,9 @@ function renderDrawer() {
       <div class="drawer-foot">
         <div class="chat-input-wrap">
           <textarea class="chat-input" id="chat-input" rows="1" placeholder="例如：关闭 问卷数据"></textarea>
-          <button class="chat-send" type="button" data-action="send-chat" aria-label="发送">${icon("send")}</button>
+          <button class="chat-send" type="button" data-action="send-chat" aria-label="发送" ${ui.chatBusy ? "disabled" : ""}>${icon("send")}</button>
         </div>
-        <p class="chat-hint">Enter 发送 · Shift + Enter 换行 · 关单只允许唯一命中</p>
+        <p class="chat-hint">所有自然语言先交给 Coze 解析 · 关单确认后才写入 · Enter 发送</p>
       </div>
     </aside>
   `;
@@ -718,9 +759,10 @@ function renderChatMessage(message) {
     return `<div class="chat-message user"><div class="chat-bubble">${esc(message.text)}</div></div>`;
   }
   return `
-    <div class="chat-message">
+    <div class="chat-message ${message.pending ? "pending" : ""}">
       <div class="ai-avatar">${icon("spark")}</div>
       <div class="chat-bubble">
+        ${message.source ? `<span class="chat-source">${esc(message.source)}</span>` : ""}
         ${message.html}
         ${message.confirmTaskId ? `<button class="chat-action" type="button" data-action="confirm-task" data-id="${esc(message.confirmTaskId)}">${esc(message.confirmLabel || "确认关闭")}</button>` : ""}
       </div>
@@ -735,6 +777,7 @@ function scrollChatBottom() {
 
 function renderSettingsModal() {
   const remote = ui.health.agent;
+  const todoReady = Boolean(ui.health.todoStore);
   const adminLocked = Boolean(ui.health.adminLocked);
   const adminOnline = Boolean(ui.health.adminSession);
   const schedule = ui.health.schedule || {};
@@ -743,8 +786,7 @@ function renderSettingsModal() {
   const manualOpen = Boolean(ui.health.manualOpen || schedule.manualOpen);
   const manualUntil = formatClock(ui.health.manualOpenUntil || schedule.manualOpenUntil);
   const publicQuotaAvailable = schedule.quotaAvailable !== false;
-  const adminActive = remote && adminOnline;
-  const selected = state.settings.engine === "coze" && remote ? "coze" : "local";
+  const selected = state.settings.engine === "coze" && remote && todoReady ? "coze" : "local";
   const cozeStatus = remote
     ? manualOpen
       ? "公开开放中"
@@ -760,21 +802,15 @@ function renderSettingsModal() {
           ? "额度已用完"
           : "等待开放"
         : "未配置";
-  const statusTitle = manualOpen
-    ? adminOnline ? "已对所有人开放" : "Agent 公开开放中"
-    : remote
-      ? adminActive
-        ? "管理员会话已连接"
-        : publicOpen
-          ? "Agent 定时开放中"
-          : "服务端代理已连接"
+  const statusTitle = remote
+    ? adminOnline
+      ? "管理员会话已连接"
+      : publicOpen
+        ? "Agent 当前开放"
+        : "服务端代理已连接"
     : adminLocked
       ? "Coze Agent 已锁定"
-      : schedule.enabled
-        ? publicOpen
-          ? "今日公开额度已用完"
-          : "Agent 等待开放"
-        : "当前未检测到 Agent 服务";
+      : "当前未检测到 Agent 服务";
   const scheduleLabel = manualOpen
     ? publicQuotaAvailable
       ? `公开开放至 ${manualUntil || "管理员关闭"} · 今日剩余 ${schedule.remainingToday ?? 0} 次`
@@ -815,7 +851,7 @@ function renderSettingsModal() {
                 ? `<button class="btn btn-danger" type="button" data-action="admin-public-close" ${ui.publicBusy ? "disabled" : ""}>${ui.publicBusy ? "处理中…" : "立即关闭公开访问"}</button>`
                 : [15, 30, 60].map((minutes) => `<button class="btn ${minutes === 30 ? "btn-primary" : "btn-ghost"}" type="button" data-action="admin-public-open" data-minutes="${minutes}" ${ui.publicBusy ? "disabled" : ""}>开放 ${minutes} 分钟</button>`).join("")}
             </div>
-            <div class="admin-public-note">公开调用仍受每日额度和单 IP 频率限制；服务重启会自动关闭。</div>
+            <div class="admin-public-note">公开调用仍受每日额度和单 IP 频率限制；服务重启会自动关闭。台账写入仅走你的 todo 扣子数据库。</div>
           </div>` : "";
   $("#modal-root").innerHTML = `
     <div class="modal-overlay" data-action="close-modal">
@@ -827,17 +863,21 @@ function renderSettingsModal() {
         <div class="modal-body">
           <label class="engine-option ${selected === "local" ? "selected" : ""}" data-action="select-engine" data-engine="local">
             <input type="radio" name="engine" ${selected === "local" ? "checked" : ""} />
-            <span><strong>本地演示引擎</strong><span>使用可复现的规则抽取、日期归一化和本地台账。无需网络，适合作品集演示和验收回归。</span></span>
+            <span><strong>本地演示引擎</strong><span>使用可复现的规则抽取、日期归一化和本地演示数据；不写 Coze todo 扣子数据库。</span></span>
           </label>
           <label class="engine-option ${selected === "coze" ? "selected" : ""} ${remote ? "" : "disabled"}" data-action="select-engine" data-engine="coze">
             <input type="radio" name="engine" ${selected === "coze" ? "checked" : ""} ${remote ? "" : "disabled"} />
-            <span><strong>Coze Agent API · ${cozeStatus}</strong><span>前端只请求 <span class="mono">/api/agent</span>；Node 服务验证开放时段或管理员会话后才会调用 Coze。</span></span>
+            <span><strong>Coze Agent API · ${cozeStatus}</strong><span>会议整理走 Coze，自然语言走 <span class="mono">/api/chat</span>；台账读写你的 todo 扣子数据库，Token 只保存在 Node 服务端。</span></span>
           </label>
           ${adminLoginBlock}
           ${adminSessionBlock}
           <div class="settings-status">
             ${icon(remote ? "check" : "link")}
             <div><strong>${statusTitle}</strong><br>${esc(ui.health.reason || "使用本地演示引擎即可完整运行。")}${scheduleHint}${setupHint}</div>
+          </div>
+          <div class="settings-status">
+            ${icon(todoReady ? "check" : "link")}
+            <div><strong>${todoReady ? "todo 扣子数据库已连接" : "todo 扣子数据库未连接"}</strong><br>${todoReady ? "Coze 模式下会先写库、再回查；本地演示只改当前页面，不写扣子数据库。" : "配置 COZE_TODO_DATABASE_ID 与 COZE_TODO_CONNECTOR_UID 后才能启用写库模式。"}</div>
           </div>
         </div>
         <div class="modal-foot">
@@ -851,6 +891,10 @@ function renderSettingsModal() {
 
 async function processDraft() {
   if (ui.processing) return;
+  if (state.settings.engine === "coze" && !ui.health.todoStore) {
+    showToast("Coze Agent 已连接，但 todo 扣子数据库不可用，已停止整理，避免出现“页面成功但数据库没写入”。", "error");
+    return;
+  }
   const draft = { ...state.draft };
   if (!draft.transcript.trim()) {
     showToast("请先粘贴会议转写。", "warning");
@@ -894,38 +938,57 @@ async function processDraft() {
         meeting = meetingFromRemote(base, remote, Math.max(1, Math.round((performance.now() - started) / 1000)));
         if (!meeting) throw new Error("Agent 没有返回可用的结构化待办");
       } catch (error) {
-        showToast(`远程 Agent 调用失败，已切回本地引擎：${error.message}`, "warning");
-        state.settings.engine = "local";
+        showToast(`Coze 结构化失败，未写入任何 todo：${error.message}`, "error");
+        return;
       }
     }
 
+    if (!meeting && state.settings.engine === "coze") {
+      showToast("Coze Agent 未返回结构化任务，已停止写入。", "error");
+      return;
+    }
     if (!meeting) meeting = buildPresetMeeting(draft) || buildLocalMeeting(base, Math.max(1, Math.round((performance.now() - started) / 1000)));
     ui.stepIndex = 3;
     render();
     await delay(360);
 
-    const duplicateIndex = state.meetings.findIndex((item) => meetingContentKey(item) === meetingContentKey(meeting));
-    const isUpdate = duplicateIndex >= 0;
-    if (isUpdate) {
-      const existing = state.meetings[duplicateIndex];
-      meeting.id = existing.id;
-      meeting.tasks = meeting.tasks.map((task) => ({ ...task, meetingId: existing.id }));
-      state.meetings.splice(duplicateIndex, 1, meeting);
-    } else {
-      state.meetings.unshift(meeting);
+    try {
+      if (usingCozeTodo()) {
+        const synced = await syncTodoStore(meeting);
+        const receipt = synced.receipt;
+        const pending = meeting.tasks.filter((task) => task.confidence === "needs").length;
+        meeting.writeReceipt = { ...receipt, source: "coze-database", ok: true };
+        meeting.resultSummary = `纪要文档已生成；${receipt.storedTaskCount}/${receipt.expectedTaskCount} 条记录已写入 Coze todo 扣子数据库并回查确认。${pending ? `其中 ${pending} 条负责人或截止时间需要确认。` : "负责人和截止时间均可回溯。"}`;
+        ui.todoReceipt = meeting.writeReceipt;
+        state.draft = { ...draft };
+        await refreshTodoStateFromCoze({
+          preserveMeeting: meeting,
+          selectMeetingKey: todoMeetingKey(meeting.title, meeting.date)
+        });
+        const selected = selectedMeeting();
+        if (selected) selected.resultSummary = meeting.resultSummary;
+        state.ui.showResult = true;
+        state.resultTab = meeting.tasks.length ? "tasks" : "minutes";
+        state.ui.lastProcessed = { meetingId: state.selectedMeetingId, key: draftKey(state.draft) };
+        state.view = "workbench";
+        showToast(meeting.tasks.length ? `已整理 ${meeting.tasks.length} 条待办，Coze todo 扣子数据库写入 ${receipt.storedTaskCount} 行并完成回查。` : "纪要已生成，原文没有识别到明确待办。", meeting.tasks.length ? "success" : "warning");
+      } else {
+        const nextMeetings = [meeting, ...state.meetings];
+        meeting.writeReceipt = null;
+        meeting.resultSummary = `纪要文档已生成；${meeting.tasks.length} 条待办仅保存在本地演示数据中，未写入 Coze 扣子数据库。`;
+        state.meetings = nextMeetings;
+        state.selectedMeetingId = meeting.id;
+        state.ui.showResult = true;
+        state.resultTab = meeting.tasks.length ? "tasks" : "minutes";
+        state.draft = { ...draft };
+        state.ui.lastProcessed = { meetingId: meeting.id, key: draftKey(state.draft) };
+        state.view = "workbench";
+        showToast(meeting.tasks.length ? `已整理 ${meeting.tasks.length} 条待办；本地演示模式不写库。` : "纪要已生成，本地演示模式不写库。", "warning");
+      }
+    } catch (error) {
+      state.ui.lastProcessed = null;
+      showToast(`Coze todo 扣子数据库写入失败，本次结果未加入台账：${error.message}`, "error");
     }
-    state.selectedMeetingId = meeting.id;
-    state.ui.showResult = true;
-    state.resultTab = "tasks";
-    state.draft = { ...draft };
-    state.ui.lastProcessed = { meetingId: meeting.id, key: draftKey(state.draft) };
-    state.view = "workbench";
-    const toast = meeting.tasks.length
-      ? isUpdate
-        ? `已更新原会议记录，${meeting.tasks.length} 条待办已同步，没有重复新增。`
-        : `已整理 ${meeting.tasks.length} 条待办并写入台账。`
-      : "纪要已生成，但原文没有识别到明确待办。";
-    showToast(toast, meeting.tasks.length ? "success" : "warning");
   } finally {
     ui.processing = false;
     ui.stepIndex = -1;
@@ -1059,56 +1122,104 @@ function deleteMeeting(meetingId) {
   showToast(`已删除《${meeting.title}》及 ${taskCount} 条关联任务。`, "success");
 }
 
-function updateTaskField(taskId, field, value) {
+async function updateTaskField(taskId, field, value) {
   const found = findTask(taskId);
   if (!found) return;
   const { task } = found;
-  if (field === "owner") task.owner = value.trim() || "待定";
-  if (field === "due") task.due = value;
+  const nextValue = field === "owner" ? value.trim() || "待定" : value;
+  if (usingCozeTodo()) {
+    try {
+      const result = await persistTaskFields(taskId, { [field]: nextValue });
+      await refreshTodoStateFromCoze();
+      const verified = result.task || task;
+      const confidence = verified.owner === "待定" || !verified.due ? "needs" : "edited";
+      showToast(`字段已写入 Coze todo 扣子数据库并回查；置信度改为“${confidenceLabel(confidence)}”。`, "success");
+    } catch (error) {
+      showToast(`字段未写入 Coze todo 扣子数据库：${error.message}`, "error");
+    }
+    return;
+  }
+  const before = { ...task };
+  if (field === "owner") task.owner = nextValue;
+  if (field === "due") task.due = nextValue;
   task.edited = true;
   task.confidence = task.owner === "待定" || !task.due ? "needs" : "edited";
   if (task.due) task.priority = daysBetween(found.meeting.date, task.due) <= 3 ? "high" : "medium";
   render();
-  showToast(`字段已更新；置信度改为“${confidenceLabel(task.confidence)}”。`, "success");
+  showToast(`字段已更新；本地演示模式不写 Coze 扣子数据库。`, "warning");
 }
 
-function updateTaskStatus(taskId, status) {
+async function updateTaskStatus(taskId, status) {
   const found = findTask(taskId);
   if (!found) return;
-  found.task.status = status;
-  found.task.updatedAt = new Date().toISOString();
-  render();
-  showToast(`《${found.task.title}》已更新为“${statusLabel(status)}”。`, "success");
+  if (found.task.status === status) return;
+  const confirmText = usingCozeTodo()
+    ? `确认把《${found.task.title}》标记为已完成？确认后会写入 Coze todo 扣子数据库。`
+    : `确认把《${found.task.title}》标记为已完成？本地演示只修改当前页面，不写 Coze todo 扣子数据库。`;
+  if (status === "done" && !window.confirm(confirmText)) {
+    render();
+    return;
+  }
+  if (usingCozeTodo()) {
+    try {
+      const result = await persistTaskStatus(taskId, status);
+      await refreshTodoStateFromCoze();
+      showToast(`《${found.task.title}》已更新为“${statusLabel(status)}”；数据库回查状态为 ${result.receipt.databaseStatus}。`, "success");
+    } catch (error) {
+      showToast(`状态未写入 Coze todo 扣子数据库：${error.message}`, "error");
+    }
+    return;
+  }
+  try {
+    found.task.status = status;
+    found.task.updatedAt = new Date().toISOString();
+    render();
+    showToast(`《${found.task.title}》已更新为“${statusLabel(status)}”；本地演示模式不写库。`, "warning");
+  } catch (error) {
+    render();
+    showToast(`状态未写入：${error.message}`, "error");
+  }
 }
 
-function askStatusDone(taskId) {
-  const found = findTask(taskId);
-  if (!found || found.task.status === "done") return;
-  ui.pendingStatus = taskId;
-  render();
-  renderStatusConfirmModal(found.task);
-}
-
-function confirmStatusDone() {
-  const taskId = ui.pendingStatus;
-  if (!taskId) return;
-  ui.pendingStatus = null;
-  closeModal();
-  updateTaskStatus(taskId, "done");
-}
-
-function confirmTaskDone(taskId) {
+async function confirmTaskDone(taskId) {
   const found = findTask(taskId);
   if (!found) {
     ui.chatMessages.push({ role: "assistant", html: "没有找到这条任务，没有写入任何数据。" });
     renderDrawer();
     return;
   }
-  found.task.status = "done";
-  found.task.updatedAt = new Date().toISOString();
-  ui.chatMessages.push({ role: "assistant", html: `已把《${esc(found.task.title)}》标记为已完成。<br><strong>写入回执：</strong>更新 1 行 · 任务 ID <span class="mono">${esc(found.task.id)}</span> · 状态 done。` });
-  render();
-  showToast(`已更新 1 行，回执已读取。`, "success");
+  if (found.task.status === "done") {
+    ui.chatMessages.push({ role: "assistant", html: `《${esc(found.task.title)}》已经是已完成状态，没有重复写入。` });
+    renderDrawer();
+    return;
+  }
+  if (!usingCozeTodo()) {
+    found.task.status = "done";
+    found.task.updatedAt = new Date().toISOString();
+    ui.chatMessages.push({
+      role: "assistant",
+      source: "本地演示模式",
+      html: `已把《${esc(found.task.title)}》在当前演示数据中标记为已完成。<br><strong>未写入 Coze todo 扣子数据库。</strong>`
+    });
+    render();
+    showToast("本地演示模式：状态只改当前页面，不写库。", "warning");
+    return;
+  }
+  try {
+    const result = await persistTaskStatus(taskId, "done");
+    await refreshTodoStateFromCoze();
+    ui.chatMessages.push({
+      role: "assistant",
+      source: "Coze todo 数据库回执",
+      html: `已把《${esc(found.task.title)}》标记为已完成。<br><strong>数据库回查：</strong>更新 1 行 · 记录 ID <span class="mono">${esc(taskId)}</span> · 数据库状态 ${esc(result.receipt.databaseStatus)}。`
+    });
+    render();
+    showToast(`已更新 1 行，数据库回查 ${result.receipt.databaseStatus}。`, "success");
+  } catch (error) {
+    ui.chatMessages.push({ role: "assistant", source: "Coze 数据库写入失败", html: `没有完成关单：${esc(error.message)}。任务状态保持不变。` });
+    renderDrawer();
+    showToast(`关单未写入：${error.message}`, "error");
+  }
 }
 
 function confirmResult() {
@@ -1150,60 +1261,160 @@ function closeDrawer() {
   renderDrawer();
 }
 
-function sendChat(prefill = "") {
+async function sendChat(prefill = "") {
+  if (ui.chatBusy) return;
   const input = $("#chat-input");
   const text = String(prefill || input?.value || "").trim();
   if (!text) return;
   ui.chatMessages.push({ role: "user", text });
-  const response = answerQuery(text, state.meetings, new Date());
-  ui.chatMessages.push({ role: "assistant", ...response });
+  const pendingMessage = {
+    role: "assistant",
+    source: "Coze Agent",
+    pending: true,
+    html: "正在理解你的意图并核对 Coze todo 扣子数据库…"
+  };
+  ui.chatMessages.push(pendingMessage);
+  ui.chatBusy = true;
   renderDrawer();
-  requestAnimationFrame(() => {
-    const next = $("#chat-input");
-    if (next) next.focus();
-  });
+  try {
+    const result = await runRemoteChat({
+      message: text,
+      tasks: allTasks().map((task) => ({
+        id: task.id,
+        title: task.title,
+        owner: task.owner,
+        due: task.due,
+        status: task.status,
+        meetingTitle: task.meetingTitle,
+        sourceQuote: task.sourceQuote
+      }))
+    });
+    Object.assign(pendingMessage, chatResponseFromAgent(result), { pending: false });
+  } catch (error) {
+    Object.assign(pendingMessage, {
+      pending: false,
+      source: "Coze 调用失败",
+      tone: "error",
+      html: `Coze 没有返回结果：${esc(error.message)}。本次没有回退到本地关键词规则，也没有修改任何 todo。`
+    });
+  } finally {
+    ui.chatBusy = false;
+    renderDrawer();
+    requestAnimationFrame(() => {
+      const next = $("#chat-input");
+      if (next) next.focus();
+    });
+  }
+}
+
+function chatResponseFromAgent(result) {
+  const intent = String(result?.intent || "unknown");
+  const source = `Coze 语义识别 · ${intent}`;
+  const tasks = allTasks();
+  const open = tasks.filter((task) => task.status !== "done");
+  const reply = String(result?.reply || "").trim();
+
+  if (intent === "close_task") {
+    const found = result?.taskId ? findTask(result.taskId) : null;
+    if (!found) return { source, html: "Coze 没有返回台账中存在的唯一任务 ID，因此没有准备关单。" };
+    return {
+      source,
+      html: `识别到你要关闭《${esc(found.task.title)}》· ${esc(found.task.owner)} · ${esc(found.task.due || "截止待定")}。<br>当前仅完成语义定位，<strong>尚未写入</strong>。`,
+      confirmTaskId: found.task.id,
+      confirmLabel: "确认并写入 todo 回执"
+    };
+  }
+
+  if (intent === "query_owner") {
+    const owner = String(result?.owner || "").trim();
+    if (!owner) return { source, html: esc(reply || "没有识别到具体负责人，请补充姓名。") };
+    const list = open.filter((task) => task.owner === owner);
+    return {
+      source,
+      html: list.length
+        ? `${esc(owner)}当前有 <strong>${list.length}</strong> 条未完成：${renderChatTaskList(list)}`
+        : `${esc(owner)}当前没有未完成任务。`
+    };
+  }
+
+  if (intent === "query_overdue") {
+    const list = open.filter((task) => isOverdue(task.due, new Date()));
+    return { source, html: list.length ? `当前有 <strong>${list.length}</strong> 条逾期：${renderChatTaskList(list, true)}` : "当前没有逾期未完成的任务。" };
+  }
+
+  if (intent === "query_due_week") {
+    const list = open.filter((task) => isThisWeek(task.due, new Date()));
+    return { source, html: list.length ? `本周还有 <strong>${list.length}</strong> 条待办：${renderChatTaskList(list)}` : "本周没有到期未完成的待办。" };
+  }
+
+  if (intent === "query_pending") {
+    const list = open.filter((task) => task.owner === "待定" || !task.due);
+    return { source, html: list.length ? `有 <strong>${list.length}</strong> 条待补：${renderChatTaskList(list)}` : "目前没有负责人或截止时间待补的待办。" };
+  }
+
+  if (intent === "summary") {
+    const stats = taskStats(state.meetings, new Date());
+    return { source, html: `当前共 <strong>${stats.total}</strong> 条任务：未完成 ${stats.open} 条，已完成 ${stats.done} 条，逾期 ${stats.overdue} 条，本周到期 ${stats.thisWeek} 条，字段待补 ${stats.pending} 条。` };
+  }
+
+  if (intent === "query_tasks") {
+    const found = result?.taskId ? findTask(result.taskId) : null;
+    if (found) {
+      return { source, html: `找到《${esc(found.task.title)}》：负责人 ${esc(found.task.owner)}，截止 ${esc(found.task.due || "待定")}，状态 ${statusLabel(found.task.status)}。` };
+    }
+    return { source, html: open.length ? `当前未完成任务共 <strong>${open.length}</strong> 条，先列前 ${Math.min(8, open.length)} 条：${renderChatTaskList(open.slice(0, 8))}` : "当前没有未完成任务。" };
+  }
+
+  if (intent === "help") {
+    return { source, html: "我可以按负责人、本周、逾期、待补字段查询任务，汇总当前进展，也可以在你二次确认后关闭一条待办。" };
+  }
+
+  if (intent === "blocked") {
+    return { source, html: esc(reply || "这个操作风险较高，已被拦截。请把任务说得更具体。") };
+  }
+
+  return { source, html: `${esc(reply || "我还不能确定你指的是哪条任务。")}<br>可以补充任务名、负责人或时间范围。` };
+}
+
+function renderChatTaskList(list, showDue = false) {
+  return `<ul>${list.map((task) => `<li>${esc(task.title)} · ${esc(task.owner)} · ${showDue ? `原定 ${esc(task.due || "待定")}` : esc(task.due ? formatMonthDay(task.due) : "截止待定")} · ${statusLabel(task.status)}</li>`).join("")}</ul>`;
 }
 
 function openSettings() {
   renderSettingsModal();
 }
 
-function renderStatusConfirmModal(task) {
-  $("#modal-root").innerHTML = `
-    <div class="modal-overlay" data-action="cancel-status">
-      <section class="modal confirm-modal" role="dialog" aria-modal="true" aria-labelledby="status-confirm-title">
-        <div class="modal-head">
-          <div><h2 id="status-confirm-title">确认完成这项任务？</h2><p>完成状态会立即写入台账，并计入已完成指标。</p></div>
-          <button class="icon-btn" type="button" data-action="cancel-status" aria-label="关闭">${icon("close")}</button>
-        </div>
-        <div class="modal-body">
-          <div class="confirm-task-name">${icon("tasks")} ${esc(task.title)}</div>
-          <p class="confirm-copy">请确认该任务已经实际交付。完成后仍可在同一位置改回“进行中”。</p>
-        </div>
-        <div class="modal-foot">
-          <button class="btn btn-ghost" type="button" data-action="cancel-status">取消</button>
-          <button class="btn btn-primary" type="button" data-action="confirm-status-done">${icon("check")} 确认完成</button>
-        </div>
-      </section>
-    </div>
-  `;
-}
-
 function closeModal() {
-  ui.pendingStatus = null;
   $("#modal-root").innerHTML = "";
 }
 
-function selectEngine(engine) {
+async function selectEngine(engine) {
   if (engine === "coze" && !ui.health.agent) {
-    showToast("Coze Agent 当前不可用：可能不在开放时段、额度已用完，或尚未配置。", "warning");
+    showToast("Coze Agent 尚未配置。先启动 Node 服务并填写环境变量。", "warning");
     return;
   }
   state.settings.engine = engine;
   state.settings.engineExplicit = true;
+  if (engine === "coze" && !ui.health.todoStore) {
+    showToast("Coze Agent 已连接，但 todo 扣子数据库未配置，不能切换到写库模式。", "error");
+    state.settings.engine = "local";
+    renderSettingsModal();
+    return;
+  }
+  if (engine === "coze") {
+    try {
+      await refreshTodoStateFromCoze();
+    } catch (error) {
+      showToast(`Coze todo 扣子数据库读取失败：${error.message}`, "error");
+      state.settings.engine = "local";
+      renderSettingsModal();
+      return;
+    }
+  }
   renderSettingsModal();
+  render();
   updateEngineChrome();
-  showToast(engine === "coze" ? "已切换到 Coze Agent。" : "已切换到本地演示引擎。", "success");
+  showToast(engine === "coze" ? "已切换到 Coze Agent，台账从 todo 扣子数据库读取。" : "已切换到本地演示引擎，所有操作不写库。", engine === "coze" ? "success" : "warning");
 }
 
 async function unlockAdminAgent() {
@@ -1220,7 +1431,7 @@ async function unlockAdminAgent() {
     await refreshHealth(false);
     if (!ui.health.agent) throw new Error("会话已建立，但 Agent 仍未启用。");
     ui.adminBusy = false;
-    selectEngine("coze");
+    await selectEngine("coze");
     showToast("管理员会话已启用，当前浏览器可调用 Coze，最多 2 小时。", "success");
   } catch (error) {
     ui.adminBusy = false;
@@ -1233,10 +1444,10 @@ async function lockAdminAgent() {
   try {
     await logoutAdminAgent();
   } catch {
-    // Clearing the local UI is still safe if the session already expired.
+    // 会话已过期时仍然需要把页面切回本地模式。
   }
   await refreshHealth(false);
-  selectEngine("local");
+  await selectEngine("local");
   showToast("管理员会话已结束，Coze 已重新锁定。", "success");
 }
 
@@ -1261,10 +1472,23 @@ async function refreshHealth(showFeedback = true) {
   if (!ui.health.agent && state.settings.engine === "coze") state.settings.engine = "local";
   if (ui.health.agent && !state.settings.engineExplicit) state.settings.engine = "coze";
   state.settings.remoteAvailable = Boolean(ui.health.agent);
+  let loadResult = null;
+  let loadError = "";
+  if (usingCozeTodo()) {
+    try {
+      loadResult = await refreshTodoStateFromCoze();
+    } catch (error) {
+      loadError = error.message;
+    }
+  }
   saveState();
   updateEngineChrome();
   if (ui.settingsOpen || $("#settings-title")) renderSettingsModal();
-  if (showFeedback) showToast(ui.health.agent ? "Agent 服务已连接。" : "当前使用本地演示引擎。", ui.health.agent ? "success" : "warning");
+  if (showFeedback) {
+    if (!ui.health.agent) showToast("当前使用本地演示引擎。", "warning");
+    else if (loadError) showToast(`Agent 已连接，但 Coze todo 扣子数据库读取失败：${loadError}`, "error");
+    else showToast(loadResult ? `Agent 已连接，已从 Coze todo 扣子数据库读取 ${loadResult.totalCount} 行。` : "Agent 服务已连接。", "success");
+  }
 }
 
 function resetDemo() {
@@ -1309,8 +1533,6 @@ function handleClick(event) {
   const { action, id, filter, text, engine, minutes } = actionButton.dataset;
   if (!action) return;
 
-  if (action === "close-modal" && actionButton.classList.contains("modal-overlay") && event.target !== actionButton) return;
-
   event.preventDefault();
   const actions = {
     process: () => processDraft(),
@@ -1329,8 +1551,6 @@ function handleClick(event) {
     "ledger-filter": () => { state.ui.ledgerFilter = filter; render(); },
     "open-meeting": () => openMeeting(id),
     "delete-meeting": () => deleteMeeting(id),
-    "cancel-status": () => closeModal(),
-    "confirm-status-done": () => confirmStatusDone(),
     "confirm-result": () => confirmResult(),
     "export-meeting": () => exportMeeting(),
     "close-drawer": () => closeDrawer(),
@@ -1381,11 +1601,6 @@ function handleChange(event) {
     return;
   }
   if (target.matches("[data-task-status]")) {
-    const found = findTask(target.dataset.taskStatus);
-    if (target.value === "done" && found?.task.status !== "done") {
-      askStatusDone(target.dataset.taskStatus);
-      return;
-    }
     updateTaskStatus(target.dataset.taskStatus, target.value);
     return;
   }
@@ -1413,20 +1628,6 @@ function handleKeydown(event) {
     event.preventDefault();
     processDraft();
   }
-}
-
-function handleTaskMouseOver(event) {
-  const row = event.target.closest?.(".task-row[data-task-id]");
-  if (!row) return;
-  if (event.relatedTarget instanceof Node && row.contains(event.relatedTarget)) return;
-  showSourceFocus(row);
-}
-
-function handleTaskMouseOut(event) {
-  const row = event.target.closest?.(".task-row[data-task-id]");
-  if (!row) return;
-  if (event.relatedTarget instanceof Node && row.contains(event.relatedTarget)) return;
-  hideSourceFocus();
 }
 
 function clearSampleIfEdited() {
@@ -1459,15 +1660,9 @@ function init() {
   document.addEventListener("input", handleInput);
   document.addEventListener("change", handleChange);
   document.addEventListener("keydown", handleKeydown);
-  document.addEventListener("mouseover", handleTaskMouseOver);
-  document.addEventListener("mouseout", handleTaskMouseOut);
   $("#menu-toggle")?.addEventListener("click", () => $("#app-shell")?.classList.toggle("sidebar-open"));
   $("#agent-fab")?.addEventListener("click", openDrawer);
   refreshHealth(false);
-  setInterval(() => refreshHealth(false), 30000);
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") refreshHealth(false);
-  });
 }
 
 init();

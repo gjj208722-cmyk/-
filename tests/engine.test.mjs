@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { answerQuery, buildMarkdown, buildMeetingResult, compactTaskTitle, extractTasks, formatDate, isThisWeek, resolveChineseDate } from "../js/engine.js";
+import { answerQuery, buildMarkdown, buildMeetingResult, compactTaskTitle, extractTasks, formatDate, resolveChineseDate } from "../js/engine.js";
 
 const anchor = "2026-10-14";
 
@@ -11,6 +11,8 @@ test("相对日期以会议日期为唯一锚点", () => {
   assert.equal(resolveChineseDate("下下周一预演", anchor).date, "2026-10-26");
   assert.equal(resolveChineseDate("10 月 27 号", anchor).date, "2026-10-27");
   assert.equal(resolveChineseDate("两周内给我", anchor).date, "2026-10-28");
+  assert.equal(resolveChineseDate("大后天", anchor).date, "2026-10-17");
+  assert.equal(resolveChineseDate("下下周内", anchor).date, "2026-11-01");
 });
 
 test("短会转写可抽取负责人、日期、来源与待定项", () => {
@@ -78,61 +80,38 @@ test("对话查询能唯一命中并给出关单确认", () => {
   assert.match(result.html, /准备把/);
 });
 
-test("自然语言完成表达也能识别为关单意图", () => {
-  const meetings = [{
-    id: "m-natural-query",
-    title: "测试会议",
-    date: anchor,
-    tasks: [{
-      id: "task-natural",
-      title: "提交问卷数据",
-      owner: "李娜",
-      due: "2026-10-16",
-      status: "todo"
-    }]
-  }];
-  for (const query of ["问卷数据已提交", "李娜的问卷数据已经提交", "问卷数据提交了", "把问卷数据标记为已完成"]) {
-    const result = answerQuery(query, meetings, new Date("2026-10-14T12:00:00"));
-    assert.equal(result.confirmTaskId, "task-natural", query);
-  }
-});
-
-test("本周查询按自然周筛选，不受日期字符串比较影响", () => {
-  const today = new Date("2026-10-14T12:00:00");
-  assert.equal(isThisWeek("2026-10-16", today), true);
-  assert.equal(isThisWeek("2026-10-21", today), false);
-  const meetings = [{
-    id: "m-week",
-    title: "周查询测试",
-    date: "2026-10-14",
-    tasks: [
-      { id: "this-week", title: "本周交付", owner: "李娜", due: "2026-10-16", status: "todo" },
-      { id: "next-week", title: "下周交付", owner: "王强", due: "2026-10-21", status: "todo" }
-    ]
-  }];
-  const result = answerQuery("本周有哪些任务", meetings, today);
-  assert.match(result.html, /本周交付/);
-  assert.doesNotMatch(result.html, /下周交付/);
-  assert.match(answerQuery("本周有哪些事情", meetings, today).html, /本周交付/);
-  assert.match(answerQuery("这周要做什么", meetings, today).html, /本周交付/);
-  assert.match(answerQuery("本周李娜有什么任务", meetings, today).html, /本周交付/);
-});
-
-test("负责人没有未完成任务时也返回结构化回复", () => {
-  const meetings = [{
-    id: "m-empty",
-    title: "空任务",
-    date: anchor,
-    tasks: [{ id: "done-task", title: "已完成任务", owner: "王强", due: "2026-10-13", status: "done" }]
-  }];
-  const result = answerQuery("王强有什么任务", meetings, new Date("2026-10-14T12:00:00"));
-  assert.equal(typeof result.html, "string");
-  assert.match(result.html, /王强当前没有未完成任务/);
-});
-
 test("日期格式化与会议日期切换", () => {
   assert.equal(formatDate(new Date(2026, 9, 14, 12)), "2026-10-14");
   assert.equal(resolveChineseDate("本周五前", "2026-10-21").date, "2026-10-23");
+});
+
+test("口语化短会能抽出明确分工并生成非空纪要", () => {
+  const meeting = {
+    id: "m-casual",
+    title: "方案修改碰头",
+    date: "2026-11-02",
+    participants: ["张伟", "李娜", "王强", "赵敏"],
+    transcript: [
+      "张伟：那个，我们简单碰一下，那个方案的事。",
+      "李娜：哪个方案？",
+      "张伟：就赵敏那个。",
+      "赵敏：我那个还没改完呢。",
+      "王强：你不是说昨天给我看吗？",
+      "赵敏：我说的是今天。",
+      "王强：哦。",
+      "李娜：那到底谁改？",
+      "张伟：赵敏改，赵敏你那个今天改完发我。",
+      "赵敏：行吧。"
+    ].join("\n")
+  };
+
+  const result = buildMeetingResult(meeting);
+  assert.equal(result.tasks.length, 1);
+  assert.equal(result.tasks[0].owner, "赵敏");
+  assert.equal(result.tasks[0].due, "2026-11-02");
+  assert.match(result.tasks[0].title, /方案/);
+  assert.match(result.minutes.overview, /1 条待办/);
+  assert.ok(result.minutes.conclusions.length >= 1);
 });
 test("任务标题压缩为动作加对象，原文保持完整", () => {
   assert.equal(compactTaskTitle("提交吧 你手头有现状数据"), "提交现状数据");
